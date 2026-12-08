@@ -1,211 +1,205 @@
 #!/bin/bash
+#
+# Builds the third party libraries used by fillet_transcode, in place, next to
+# the fillet sources (./cbffmpeg, ./cbfdkaac, ./cblibcurl and, for software
+# encoding, ./cbx264 and ./x265_3.0).
+#
+# Supported build hosts: Ubuntu 24.04 LTS and Ubuntu 26.04 LTS (22.04 works too).
+#
+# FFmpeg is the official FFmpeg 9.1 release (LGPL build - no --enable-nonfree and
+# no libnpp, which FFmpeg removed).  The release tarball is verified against its
+# SHA-256 before it is used.
+#
+# NVENC: FFmpeg loads the NVIDIA driver libraries at run time through
+# nv-codec-headers, so no CUDA toolkit is needed to build or to run.
+# nv-codec-headers n12.0.16.1 needs NVIDIA driver 520.56.06 or newer.  With a
+# newer driver you can pick a newer header release, for example:
+#     NVCODEC_VERSION=n13.0.19.0 ./setuptranscode.sh   (needs driver 570 or newer)
+#
+# Options (environment variables):
+#     FORCE_GPU=1     build the NVENC version even if no NVIDIA card is found
+#     FORCE_GPU=0     build the software (x264/x265) version
+#     JOBS=N          parallel build jobs (default: number of cpus)
 
-whichnasm="/usr/bin/nasm"
-whichyasm="/usr/bin/yasm"
-yasmdownload="http://www.tortall.net/projects/yasm/releases/yasm-1.3.0.tar.gz"
-yasmfile="yasm-1.3.0.tar.gz"
-nasmdownload="https://www.nasm.us/pub/nasm/releasebuilds/2.14/nasm-2.14.tar.gz"
-nasmfile="nasm-2.14.tar.gz"
-x265download="http://ftp.videolan.org/pub/videolan/x265/x265_3.0.tar.gz"
-nvidiacheck=`lspci -nn | egrep -i '3d|display|vga' | grep 'NVIDIA'`
-yasmcheck=`yasm --version`
+set -u
 
-# IMPORTANT!!!
-# Please make sure your CUDA directories are setup corrrectly
-# This is how they are setup on my system.  Yours may be different.
-cudainclude="/usr/local/cuda-12.1/include"
-cudalib="/usr/local/cuda-12.1/lib64"
+FFMPEG_VERSION="9.1"
+FFMPEG_TARBALL="ffmpeg-${FFMPEG_VERSION}.tar.xz"
+FFMPEG_URL="https://ffmpeg.org/releases/${FFMPEG_TARBALL}"
+FFMPEG_SHA256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+NVCODEC_VERSION="${NVCODEC_VERSION:-n12.0.16.1}"
+NVCODEC_URL="https://git.videolan.org/git/ffmpeg/nv-codec-headers.git"
+X265_URL="https://download.videolan.org/pub/videolan/x265/x265_3.0.tar.gz"
+JOBS="${JOBS:-$(nproc)}"
+TOPDIR="$(pwd)"
 
-sudo apt-get update
-sudo apt-get upgrade
-sudo apt-get install build-essential -y
-sudo apt-get install git -y
-sudo apt-get install mercurial -y
-sudo apt-get install cmake -y
-sudo apt-get install cmake-curses-gui -y
-sudo apt-get install gdb -y
-sudo apt-get install g++ -y
-sudo apt-get install libnuma-dev -y
-sudo apt-get install pkg-config -y
-sudo apt-get install autoconf -y
-sudo apt-get install libtool-bin -y
-sudo apt-get install libtool -y
-sudo apt-get install zlib1g-dev -y
+fail() {
+    echo "ERROR: $*"
+    exit 1
+}
 
-#----------------------------------------------------------------------------------------------------------------------------------------------
+if [ ! -f "MakefileTranscode" ]; then
+    fail "please run this script from the fillet project directory"
+fi
 
-echo "Installing YASM"
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    echo "STATUS: build host is ${PRETTY_NAME:-unknown}"
+    case "${VERSION_ID:-}" in
+        24.04|26.04|22.04) ;;
+        *) echo "WARNING: this script is tested on Ubuntu 24.04 and 26.04 - continuing anyway" ;;
+    esac
+fi
 
-if [ -f "$yasmfile" ]; then
-    echo "YASM already downloaded"
-else
-    wget $yasmdownload
-    if [ ! -f $yasmfile ]; then
-        echo "ERROR: Unable to download $yasmdownload - check network connection!"
-        exit
+sudo apt-get update || fail "apt-get update failed"
+sudo apt-get upgrade -y
+# nasm comes from the distribution now (2.16+ on 24.04 - the old 2.14 source build
+# can not assemble current FFmpeg) and yasm is no longer needed
+sudo apt-get install -y build-essential git cmake pkg-config autoconf automake \
+     libtool libtool-bin zlib1g-dev nasm libnuma-dev libssl-dev wget xz-utils \
+     ca-certificates pciutils gdb || fail "unable to install the build packages"
+
+if [ -n "${FORCE_GPU:-}" ]; then
+    if [ "${FORCE_GPU}" = "1" ]; then
+        nvidiacheck="forced"
+    else
+        nvidiacheck=""
     fi
-fi
-tar xzf $yasmfile
-cd yasm-1.3.0
-./configure --prefix=/usr
-make -j4
-sudo make install
-cd ..
-
-if [ -e "$whichyasm" ]; then
-    echo "SUCCESS: YASM compiled and installed"
 else
-    echo "ERROR: YASM did not compile and install - aborting installation!"
-    exit
+    nvidiacheck=$(lspci -nn 2>/dev/null | grep -Ei '3d|display|vga' | grep 'NVIDIA')
 fi
 
 #----------------------------------------------------------------------------------------------------------------------------------------------
 
-echo "Installing NASM"
-if [ -f "$nasmfile" ]; then
-    echo "NASM already downloaded"
-else
-    wget $nasmdownload
-    if [ ! -f $nasmfile ]; then
-        echo "ERROR: Unable to download $nasmdownload - check network connection!"
-        exit
-    fi
-fi
-tar xzf $nasmfile
-cd nasm-2.14
-./configure --prefix=/usr
-make -j4
-sudo make install
-cd ..
-
-if [ -f "$whichnasm" ]; then
-    echo "SUCCESS: NASM compiled and installed"
-else
-    echo "ERROR: NASM did not compile and install - aborting installation!"
-    exit
+echo "STATUS: Installing nv-codec-headers ${NVCODEC_VERSION} (local copy, used only to build FFmpeg)"
+NVPREFIX="${TOPDIR}/nvcodec-install"
+if [ -n "$nvidiacheck" ]; then
+    rm -rf nv-codec-headers
+    git clone --depth 1 --branch "${NVCODEC_VERSION}" "${NVCODEC_URL}" nv-codec-headers || fail "unable to download nv-codec-headers ${NVCODEC_VERSION}"
+    make -C nv-codec-headers install PREFIX="${NVPREFIX}" || fail "unable to install nv-codec-headers"
+    export PKG_CONFIG_PATH="${NVPREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
 fi
 
 #----------------------------------------------------------------------------------------------------------------------------------------------
 
-echo "Installing FFMPEG from cannonbeach fork"
-git clone https://git.videolan.org/git/ffmpeg/nv-codec-headers.git
-pushd nv-codec-headers
-make
-sudo make install
-popd
+echo "STATUS: Installing FFmpeg ${FFMPEG_VERSION}"
+if [ ! -f "${FFMPEG_TARBALL}" ]; then
+    wget -O "${FFMPEG_TARBALL}.part" "${FFMPEG_URL}" || fail "unable to download ${FFMPEG_URL} - check network connection"
+    mv "${FFMPEG_TARBALL}.part" "${FFMPEG_TARBALL}"
+fi
+echo "${FFMPEG_SHA256}  ${FFMPEG_TARBALL}" | sha256sum -c - || fail "${FFMPEG_TARBALL} does not match the expected SHA-256 - delete it and try again"
 
-git clone https://github.com/cannonbeach/FFmpeg.git ./cbffmpeg
-cd cbffmpeg
-#git checkout -b release4.0 remotes/origin/release/4.0
+if [ -d cbffmpeg ]; then
+    # the old cannonbeach FFmpeg fork (or a previous build) - keep it out of the way
+    backup="cbffmpeg.old.$(date +%Y%m%d%H%M%S)"
+    echo "STATUS: moving the existing ./cbffmpeg to ./${backup}"
+    mv cbffmpeg "${backup}" || fail "unable to move ./cbffmpeg"
+fi
+mkdir cbffmpeg
+tar -xJf "${FFMPEG_TARBALL}" -C cbffmpeg --strip-components=1 || fail "unable to extract ${FFMPEG_TARBALL}"
+
+FFMPEG_CONFIG="--enable-static --disable-shared --disable-autodetect --enable-pthreads --enable-zlib \
+               --disable-avdevice --disable-ffplay --disable-doc --disable-iconv \
+               --disable-v4l2-m2m --disable-vaapi --disable-vdpau"
+pushd cbffmpeg > /dev/null
 if [ -z "$nvidiacheck" ]; then
-    echo "No NVIDIA Hardware Found"
-    ./configure --prefix=/usr --disable-encoders --enable-swresample --disable-iconv --disable-v4l2-m2m --disable-muxers --disable-vaapi --disable-vdpau --disable-videotoolbox --disable-muxers --disable-avdevice --enable-encoder=mjpeg
+    echo "STATUS: No NVIDIA hardware found - configuring FFmpeg without NVENC"
+    ./configure ${FFMPEG_CONFIG} || fail "FFmpeg configure failed - see cbffmpeg/ffbuild/config.log"
 else
-    echo "NVIDIA Hardware Found"
-    echo $nvidiacheck
-    echo "Configuring modules with NVENC support"
-    echo "Looking for cuda include: $cudainclude and cuda lib: $cudalib"
-
-    if [ ! -d "$cudainclude" ]; then
-        echo "ERROR: Unable to find $cudainclude - aborting installation"
-        exit
-    fi
-
-    if [ ! -d "$cudalib" ]; then
-        echo "ERROR: Unable to find $cudalib - aborting installation"
-        exit
-    fi
-
-    ./configure --prefix=/usr --enable-cuda --enable-nvenc --enable-swresample --enable-nonfree --enable-libnpp --disable-iconv --disable-v4l2-m2m --disable-vaapi --disable-vdpau --disable-videotoolbox --disable-avdevice --enable-encoder=mjpeg --extra-cflags=-I$cudainclude --extra-ldflags=-L$cudalib
-#    ./configure --prefix=/usr --enable-cuda --enable-cuvid --enable-nvenc --enable-nonfree --enable-libnpp --enable-avresample --disable-iconv --disable-v4l2-m2m --disable-vaapi --disable-vdpau --disable-videotoolbox --disable-avdevice --enable-encoder=mjpeg --extra-cflags=-I$cudainclude --extra-ldflags=-L$cudalib
+    echo "STATUS: NVIDIA hardware found (${nvidiacheck}) - configuring FFmpeg with NVENC"
+    ./configure ${FFMPEG_CONFIG} --enable-ffnvcodec --enable-nvenc --enable-cuvid --enable-cuda || fail "FFmpeg configure failed - see cbffmpeg/ffbuild/config.log"
 fi
-make -j8
-echo "Installing ffprobe for source scanning"
+make -j"${JOBS}" || fail "FFmpeg did not compile"
+for lib in libavfilter/libavfilter.a libavformat/libavformat.a libswscale/libswscale.a \
+           libavcodec/libavcodec.a libswresample/libswresample.a libavutil/libavutil.a; do
+    [ -f "$lib" ] || fail "FFmpeg library $lib was not built"
+done
 if [ -f "ffprobe" ]; then
     echo "SUCCESS: ffprobe was compiled correctly"
 else
-    echo "ERROR: ffprobe was not compiled correctly - aborting installation!"
-    exit
+    fail "ffprobe was not compiled correctly - aborting installation"
 fi
-sudo make install
-cd ..
+# only ffprobe is installed (the web interface uses it to scan sources) - fillet links
+# the static libraries from this directory, and installing the FFmpeg libraries and
+# headers into /usr would collide with the distribution's FFmpeg packages
+sudo install -m 0755 ffprobe /usr/local/bin/ffprobe || fail "unable to install ffprobe"
+popd > /dev/null
 
 #----------------------------------------------------------------------------------------------------------------------------------------------
 
 if [ -z "$nvidiacheck" ]; then
-    echo "No NVIDIA Hardware Found"
-    echo "Installing x264 from cannonbeach fork"
-    git clone https://github.com/cannonbeach/x264.git ./cbx264
-    cd cbx264
-    ./configure --enable-static --disable-shared --disable-avs --disable-swscale --disable-lavf --disable-ffms --disable-gpac --disable-lsmash
-    make -j8
-    if [ -f "libx264.a" ]; then
-        echo "SUCCESS: libx264.a was compiled correctly"
-    else
-        echo "ERROR: libx264.a was not compiled correctly - aborting installation!"
-        exit
+    echo "STATUS: Installing x264 from cannonbeach fork"
+    if [ ! -d cbx264 ]; then
+        git clone https://github.com/cannonbeach/x264.git ./cbx264 || fail "unable to download x264"
     fi
-    cd ..
+    pushd cbx264 > /dev/null
+    ./configure --enable-static --disable-shared --disable-avs --disable-swscale --disable-lavf --disable-ffms --disable-gpac --disable-lsmash || fail "x264 configure failed"
+    make -j"${JOBS}"
+    [ -f "libx264.a" ] || fail "libx264.a was not compiled correctly - aborting installation"
+    echo "SUCCESS: libx264.a was compiled correctly"
+    popd > /dev/null
 else
-    echo "Skipping x264 installation since GPU will be used"
+    echo "STATUS: Skipping x264 installation since GPU will be used"
 fi
 
 #----------------------------------------------------------------------------------------------------------------------------------------------
 
-echo "Installing fdk-aac from cannonbeach fork"
-git clone https://github.com/cannonbeach/fdk-aac.git ./cbfdkaac
-cd cbfdkaac
+echo "STATUS: Installing fdk-aac from cannonbeach fork"
+if [ ! -d cbfdkaac ]; then
+    git clone https://github.com/cannonbeach/fdk-aac.git ./cbfdkaac || fail "unable to download fdk-aac"
+fi
+pushd cbfdkaac > /dev/null
 ./autogen.sh
-if [ ! -f "configure" ]; then
-    echo "ERROR: configure script was not generated - aborting installation!"
-    exit
-fi
-./configure --prefix=/usr --enable-static --with-pic
-make -j8
-if [ -f "./.libs/libfdk-aac.a" ]; then
-    echo "SUCCESS: libfdk-aac.a was compiled correctly"
-else
-    echo "ERROR: libfdk-aac.a was not compiled correctly - aborting installation!"
-    exit
-fi
-cd ..
+[ -f "configure" ] || fail "fdk-aac configure script was not generated - aborting installation"
+./configure --prefix=/usr --enable-static --with-pic || fail "fdk-aac configure failed"
+make -j"${JOBS}"
+[ -f "./.libs/libfdk-aac.a" ] || fail "libfdk-aac.a was not compiled correctly - aborting installation"
+echo "SUCCESS: libfdk-aac.a was compiled correctly"
+popd > /dev/null
 
 #----------------------------------------------------------------------------------------------------------------------------------------------
 
-echo "Installing libcurl from cannonbeach fork"
-git clone https://github.com/cannonbeach/curl.git ./cblibcurl
-cd cblibcurl
+echo "STATUS: Installing libcurl from cannonbeach fork"
+if [ ! -d cblibcurl ]; then
+    git clone https://github.com/cannonbeach/curl.git ./cblibcurl || fail "unable to download curl"
+fi
+pushd cblibcurl > /dev/null
 ./buildconf
-if [ -f "configure" ]; then
-    echo "SUCCESS: curl configure script generated"
-else
-    echo "ERROR: curl configure script not generated - aborting installation!"
-    exit
-fi
-echo "Configuring curl for compilation"
-./configure --prefix=/usr --enable-static --enable-pthreads --without-ssl --without-librtmp --without-libidn2 --without-nghttp2
-make -j8
-if [ -f "./lib/.libs/libcurl.a" ]; then
-    echo "SUCCESS: libcurl.a was compiled correctly"
-else
-    echo "ERROR: libcurl.a was not compiled correctly - aborting installation!"
-    exit
-fi
-cd ..
+[ -f "configure" ] || fail "curl configure script not generated - aborting installation"
+echo "STATUS: Configuring curl for compilation"
+./configure --prefix=/usr --enable-static --enable-pthreads --without-ssl --without-librtmp --without-libidn2 --without-nghttp2 --without-libpsl || fail "curl configure failed"
+make -j"${JOBS}"
+[ -f "./lib/.libs/libcurl.a" ] || fail "libcurl.a was not compiled correctly - aborting installation"
+echo "SUCCESS: libcurl.a was compiled correctly"
+popd > /dev/null
+
+#----------------------------------------------------------------------------------------------------------------------------------------------
 
 if [ -z "$nvidiacheck" ]; then
-    echo "No NVIDIA Hardware Found"
-    echo "Installing x265 from packaged source- please select static libs"
-    #hg clone https://bitbucket.org/multicoreware/x265 ./headx265
-    wget $x265download
+    echo "STATUS: Installing x265 3.0 (static library)"
+    if [ ! -f x265_3.0.tar.gz ]; then
+        wget "${X265_URL}" || fail "unable to download ${X265_URL}"
+    fi
     tar xzf x265_3.0.tar.gz
-    cd x265_3.0
-    cd build
-    cd linux
-    ./make-Makefiles.bash
-    make -j8
+    # x265 3.0 asks for OLD behaviour of two pre-3.5 policies, which CMake 4.x (Ubuntu
+    # 26.04) refuses - neither one changes the build on linux
+    sed -i 's/cmake_policy(SET CMP0025 OLD)/cmake_policy(SET CMP0025 NEW)/; s/cmake_policy(SET CMP0054 OLD)/cmake_policy(SET CMP0054 NEW)/' x265_3.0/source/CMakeLists.txt
+    pushd x265_3.0/build/linux > /dev/null
+    # non-interactive replacement for make-Makefiles.bash (which opens ccmake)
+    cmake -G "Unix Makefiles" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DENABLE_SHARED=OFF -DENABLE_CLI=OFF ../../source || fail "x265 cmake failed"
+    make -j"${JOBS}"
+    [ -f "libx265.a" ] || fail "libx265.a was not compiled correctly - aborting installation"
+    echo "SUCCESS: libx265.a was compiled correctly"
+    popd > /dev/null
 else
-    echo "Skipping x265 installation since GPU will be used"
+    echo "STATUS: Skipping x265 installation since GPU will be used"
 fi
 
+#----------------------------------------------------------------------------------------------------------------------------------------------
+
+if [ -z "$nvidiacheck" ]; then
+    echo "STATUS: build the software encoder version with: make -f MakefileTranscode ENABLE_GPU="
+else
+    echo "STATUS: build the NVENC version with: make -f MakefileTranscode"
+fi
 echo "Done!"

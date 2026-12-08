@@ -1,4 +1,16 @@
 #!/bin/bash
+#
+# Prepares an Ubuntu 24.04 LTS or 26.04 LTS host for fillet (web interface,
+# docker, apache).  Run setuptranscode.sh afterwards to build the libraries.
+
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    echo "STATUS- host is ${PRETTY_NAME:-unknown}"
+    case "${VERSION_ID:-}" in
+        24.04|26.04) ;;
+        *) echo "WARNING- this script is tested on Ubuntu 24.04 and 26.04 - continuing anyway" ;;
+    esac
+fi
 
 echo "STATUS- creating /var/tmp/configs directory"
 if [ ! -d "/var/tmp/configs" ]; then
@@ -92,9 +104,10 @@ sudo apt-get install -y gnupg
 echo "STATUS-making keyrings directory /etc/apt/keyrings for Nodesource GPG key"
 sudo mkdir -p /etc/apt/keyrings
 echo "STATUS-importing Nodesource GPG key"
-curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | sudo gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
 
-NODE_MAJOR=18
+# Node.js 18 is end of life - 24 is the current LTS line
+NODE_MAJOR=24
 echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_$NODE_MAJOR.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list
 
 sudo apt-get update
@@ -125,8 +138,7 @@ echo "STATUS- installing express (global)"
 sudo npm install -g express
 echo "STATUS- installing body-parser (global)"
 sudo npm install -g body-parser
-echo "STATUS- installing fs (global)"
-sudo npm install -g fs
+# (fs is part of node - the npm package called "fs" is only a placeholder)
 echo "STATUS- install archiver (global)"
 sudo npm install -g archiver
 echo "STATUS- install winston logger (global)"
@@ -153,7 +165,11 @@ echo "STATUS- installing apache"
 sudo apt-get install apache2 -y
 echo "STATUS- installing docker-buildx"
 sudo apt-get install docker-buildx -y
-#https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html#installing-on-ubuntu-and-debian
+# GPU transcoding also needs the NVIDIA driver and the NVIDIA container toolkit:
+# https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+if ! command -v nvidia-ctk > /dev/null 2>&1; then
+    echo "NOTE- nvidia-container-toolkit is not installed - it is required for NVENC transcoding in docker"
+fi
 echo "STATUS- updating pm2 (if needed)"
 sudo npm install pm2@latest -g
 sudo pm2 update

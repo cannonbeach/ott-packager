@@ -35,6 +35,7 @@
 #include <math.h>
 #include <syslog.h>
 #include <error.h>
+#include <stdatomic.h>
 #include "fillet.h"
 #include "dataqueue.h"
 #include "transvideo.h"
@@ -42,19 +43,19 @@
 
 #if defined(ENABLE_TRANSCODE)
 
-#include "../cbffmpeg/libavcodec/avcodec.h"
-#include "../cbffmpeg/libswscale/swscale.h"
-#include "../cbffmpeg/libavutil/pixfmt.h"
-#include "../cbffmpeg/libavutil/log.h"
-#include "../cbffmpeg/libavutil/opt.h"
-#include "../cbffmpeg/libavutil/imgutils.h"
-#include "../cbffmpeg/libavformat/avformat.h"
-#include "../cbffmpeg/libavfilter/buffersink.h"
-#include "../cbffmpeg/libavfilter/buffersrc.h"
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <libavutil/pixfmt.h>
+#include <libavutil/log.h>
+#include <libavutil/opt.h>
+#include <libavutil/imgutils.h>
+#include <libavformat/avformat.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 
 #if !defined(ENABLE_GPU)
-#include "../cbx264/x264.h"
-#include "../x265_3.0/source/x265.h"
+#include <x264.h>
+#include <x265.h>
 #endif // ENABLE_GPU
 
 #if defined(ENABLE_GPU)
@@ -63,12 +64,13 @@
 #define MAX_B_FRAMES 3
 #endif
 
-static volatile int video_decode_thread_running = 0;
-static volatile int video_scale_thread_running = 0;
-static volatile int video_monitor_thread_running = 0;
-static volatile int video_prepare_thread_running = 0;
-static volatile int video_encode_thread_running = 0;
-static volatile int video_thumbnail_thread_running = 0;
+// atomic instead of volatile: these are written by the control thread and read by the workers
+static atomic_int video_decode_thread_running = 0;
+static atomic_int video_scale_thread_running = 0;
+static atomic_int video_monitor_thread_running = 0;
+static atomic_int video_prepare_thread_running = 0;
+static atomic_int video_encode_thread_running = 0;
+static atomic_int video_thumbnail_thread_running = 0;
 static pthread_t video_decode_thread_id;
 static pthread_t video_scale_thread_id;
 static pthread_t video_monitor_thread_id;
@@ -99,7 +101,7 @@ typedef struct _x265_encoder_struct_ {
     x265_param       *param;
     x265_picture     *pic_in;
     x265_picture     *pic_recon;
-    x265_api         *api;
+    const x265_api   *api;     // x265_api_get() returns a const pointer
     x265_encoder     *encoder;
     x265_nal         *p_nal;
     x265_nal         *p_current_nal;
@@ -164,12 +166,24 @@ int video_sink_frame_callback(fillet_app_struct *core, uint8_t *new_buffer, int 
 int save_frame_as_jpeg(fillet_app_struct *core, AVFrame *pFrame)
 {
     const AVCodec *jpegCodec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
-    AVCodecContext *jpegContext = avcodec_alloc_context3(jpegCodec);
+    AVCodecContext *jpegContext = NULL;
     FILE *JPEG = NULL;
 
     char filename[MAX_FILENAME_SIZE];
+    char tempname[MAX_FILENAME_SIZE+8];
     AVPacket *packet = NULL;
-    int encodedFrame = 0;
+    int retcode;
+
+    if (!jpegCodec) {
+        return -1;
+    }
+    jpegContext = avcodec_alloc_context3(jpegCodec);
+    packet = av_packet_alloc();
+    if (!jpegContext || !packet) {
+        avcodec_free_context(&jpegContext);
+        av_packet_free(&packet);
+        return -1;
+    }
 
     jpegContext->bit_rate = 250000;
     jpegContext->width = THUMBNAIL_WIDTH;
@@ -178,18 +192,29 @@ int save_frame_as_jpeg(fillet_app_struct *core, AVFrame *pFrame)
     jpegContext->framerate = (AVRational){30000,1001};
     jpegContext->pix_fmt = AV_PIX_FMT_YUVJ420P;
 
-    avcodec_open2(jpegContext, jpegCodec, NULL);
+    jpegContext->color_range = AVCOL_RANGE_JPEG;
 
-    packet = av_packet_alloc();
+    retcode = avcodec_open2(jpegContext, jpegCodec, NULL);
+    if (retcode >= 0) {
+        retcode = avcodec_send_frame(jpegContext, pFrame);
+    }
+    if (retcode >= 0) {
+        retcode = avcodec_receive_packet(jpegContext, packet);
+    }
 
-    avcodec_send_frame(jpegContext, pFrame);
-    avcodec_receive_packet(jpegContext, packet);
-
-    snprintf(filename, MAX_FILENAME_SIZE-1, "/var/www/html/thumbnail%d.jpg", core->cd->identity);
-    JPEG = fopen(filename, "wb");
-    if (JPEG) {
-        fwrite(packet->data, 1, packet->size, JPEG);
-        fclose(JPEG);
+    if (retcode >= 0 && packet->size > 0) {
+        snprintf(filename, MAX_FILENAME_SIZE-1, "/var/www/html/thumbnail%d.jpg", core->cd->identity);
+        snprintf(tempname, sizeof(tempname), "%s.tmp", filename);
+        // write then rename so the web server never serves a half written jpeg
+        JPEG = fopen(tempname, "wb");
+        if (JPEG) {
+            size_t written = fwrite(packet->data, 1, packet->size, JPEG);
+            if (fclose(JPEG) == 0 && written == (size_t)packet->size) {
+                rename(tempname, filename);
+            } else {
+                unlink(tempname);
+            }
+        }
     }
     av_packet_unref(packet);
 
@@ -211,12 +236,23 @@ void *video_thumbnail_thread(void *context)
             msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->thumbnail_queue);
         }
 
+        if (!msg) {
+            // shutting down - msg was dereferenced unconditionally before
+            break;
+        }
+
         scale_struct *thumbnail_output = (scale_struct*)msg->buffer;
 
         if (thumbnail_output) {
             AVFrame *jpeg_frame;
 
             jpeg_frame = av_frame_alloc();
+            if (!jpeg_frame) {
+                av_freep(&thumbnail_output->output_data[0]);
+                free(thumbnail_output);
+                memory_return(core->fillet_msg_pool, msg);
+                continue;
+            }
 
             jpeg_frame->data[0] = thumbnail_output->output_data[0];
             jpeg_frame->data[1] = thumbnail_output->output_data[1];
@@ -228,25 +264,18 @@ void *video_thumbnail_thread(void *context)
             jpeg_frame->linesize[3] = thumbnail_output->output_stride[3];
             jpeg_frame->pts = AV_NOPTS_VALUE;
             jpeg_frame->pkt_dts = AV_NOPTS_VALUE;
-            jpeg_frame->pkt_duration = 0;
-            jpeg_frame->pkt_pos = -1;
-            jpeg_frame->pkt_size = -1;
-            jpeg_frame->key_frame = -1;
             jpeg_frame->sample_aspect_ratio = (AVRational){1,1};
-            jpeg_frame->format = 0;
-            jpeg_frame->extended_data = NULL;
+            // must match the encoder's pix_fmt - newer ffmpeg rejects the frame
+            // otherwise ("Frame size or pixel format does not match the encoder")
+            jpeg_frame->format = AV_PIX_FMT_YUVJ420P;
             jpeg_frame->color_primaries = AVCOL_PRI_BT709;
             jpeg_frame->color_trc = AVCOL_TRC_BT709;
             jpeg_frame->colorspace = AVCOL_SPC_BT709;
             jpeg_frame->color_range = AVCOL_RANGE_JPEG;
             jpeg_frame->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
             jpeg_frame->flags = 0;
-            jpeg_frame->channels = 0;
-            jpeg_frame->channel_layout = 0;
             jpeg_frame->width = THUMBNAIL_WIDTH;
             jpeg_frame->height = THUMBNAIL_HEIGHT;
-            jpeg_frame->interlaced_frame = 0;
-            jpeg_frame->top_field_first = 0;
 
             save_frame_as_jpeg(core, jpeg_frame);
 
@@ -254,6 +283,16 @@ void *video_thumbnail_thread(void *context)
             av_freep(&thumbnail_output->output_data[0]);
             free(thumbnail_output);
             thumbnail_output = NULL;
+        }
+        memory_return(core->fillet_msg_pool, msg);
+    }
+
+    // release anything still queued at shutdown
+    while ((msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->thumbnail_queue)) != NULL) {
+        scale_struct *thumbnail_output = (scale_struct*)msg->buffer;
+        if (thumbnail_output) {
+            av_freep(&thumbnail_output->output_data[0]);
+            free(thumbnail_output);
         }
         memory_return(core->fillet_msg_pool, msg);
     }
@@ -301,6 +340,22 @@ void *video_encode_thread_nvenc(void *context)
         uint32_t sar_width;
         uint32_t sar_height;
 
+        if (!video_encode_thread_running || !msg) {
+            // msg is NULL when stopping - it was dereferenced by the init below
+            while (msg) {
+                memory_return(core->raw_video_pool, msg->buffer);
+                msg->buffer = NULL;
+                if (msg->caption_buffer) {
+                    free(msg->caption_buffer);
+                    msg->caption_buffer = NULL;
+                    msg->caption_size = 0;
+                }
+                memory_return(core->fillet_msg_pool, msg);
+                msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
+            }
+            goto cleanup_nvenc_video_encode_thread;
+        }
+
         if (!gpu_data[current_encoder].initialized) {
             enum AVHWDeviceType type;
             enum AVPixelFormat hw_pix_fmt;
@@ -320,33 +375,52 @@ void *video_encode_thread_nvenc(void *context)
                 gpu_data[current_encoder].encode_codec = avcodec_find_encoder_by_name("h264_nvenc");
             }
 
-            fprintf(stderr,"NVENC: encode_codec=%p\n", gpu_data[current_encoder].encode_codec);
+            if (!gpu_data[current_encoder].encode_codec) {
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "NVENC Encoder Not Available In This FFmpeg Build - Restarting Service");
+                _Exit(0);
+            }
             gpu_data[current_encoder].encode_avctx = avcodec_alloc_context3(gpu_data[current_encoder].encode_codec);
-            fprintf(stderr,"NVENC: encode_avctx=%p\n", gpu_data[current_encoder].encode_avctx);
+            if (!gpu_data[current_encoder].encode_avctx) {
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate NVENC Context - Restarting Service");
+                _Exit(0);
+            }
 
-            snprintf(gpu_select_string,MAX_FILENAME_SIZE-1,"/dev/dri/card%d",core->cd->gpu);
+            // the cuda hwdevice takes a device index ("0", "1", ...) - with the old
+            // "/dev/dri/card%d" string strtol() returned 0, so the gpu setting was
+            // ignored and everything ran on the first gpu
+            snprintf(gpu_select_string,MAX_FILENAME_SIZE-1,"%d",core->cd->gpu);
 
             ret = av_hwdevice_ctx_create(&gpu_data[current_encoder].hw_device_ctx,
                                          type, gpu_select_string, NULL, 0);
-
-            fprintf(stderr,"NVENC: av_hwdevice_ctx_create=%d\n", ret);
+            fprintf(stderr,"NVENC: av_hwdevice_ctx_create(gpu %s)=%d\n", gpu_select_string, ret);
+            if (ret < 0) {
+                char errormsg[MAX_MESSAGE_SIZE];
+                snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Open CUDA Device %d (%d) - Restarting Service", core->cd->gpu, ret);
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                _Exit(0);
+            }
 
             gpu_data[current_encoder].encode_avctx->hw_device_ctx = av_buffer_ref(gpu_data[current_encoder].hw_device_ctx);
             gpu_data[current_encoder].encode_avctx->hw_frames_ctx = av_hwframe_ctx_alloc(gpu_data[current_encoder].hw_device_ctx);
-            gpu_data[current_encoder].hw_frames_ctx = (AVHWFramesContext*)gpu_data[current_encoder].encode_avctx->hw_frames_ctx->data;
-
-            fprintf(stderr,"NVENC: hw_device_ctx=%p\n", gpu_data[current_encoder].hw_device_ctx);
-            fprintf(stderr,"NVENC: hw_frames_ctx=%p\n", gpu_data[current_encoder].hw_frames_ctx);
-
             gpu_data[current_encoder].encode_pkt = av_packet_alloc();
-
-            fprintf(stderr,"NVENC: encode_pkt=%p\n", gpu_data[current_encoder].encode_pkt);
+            if (!gpu_data[current_encoder].encode_avctx->hw_device_ctx ||
+                !gpu_data[current_encoder].encode_avctx->hw_frames_ctx ||
+                !gpu_data[current_encoder].encode_pkt) {
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate NVENC Hardware Frames - Restarting Service");
+                _Exit(0);
+            }
+            gpu_data[current_encoder].hw_frames_ctx = (AVHWFramesContext*)gpu_data[current_encoder].encode_avctx->hw_frames_ctx->data;
 
             gpu_data[current_encoder].encode_avctx->bit_rate = core->cd->transvideo_info[current_encoder].video_bitrate * 1000;
             gpu_data[current_encoder].encode_avctx->rc_max_rate = gpu_data[current_encoder].encode_avctx->bit_rate;
             gpu_data[current_encoder].encode_avctx->width = output_width;
             gpu_data[current_encoder].encode_avctx->height = output_height;
 
+            if (msg->fps_num <= 0 || msg->fps_den <= 0) {
+                // 0/0 time base makes avcodec_open2 fail
+                msg->fps_num = 30000;
+                msg->fps_den = 1001;
+            }
             gpu_data[current_encoder].encode_avctx->time_base = (AVRational){msg->fps_den,msg->fps_num};
             gpu_data[current_encoder].encode_avctx->framerate = (AVRational){msg->fps_num,msg->fps_den};
 
@@ -407,13 +481,26 @@ void *video_encode_thread_nvenc(void *context)
 
             ret = av_hwframe_ctx_init(gpu_data[current_encoder].encode_avctx->hw_frames_ctx);
             fprintf(stderr,"NVENC: av_hwframe_ctx_init=%d\n", ret);
-            ret = avcodec_open2(gpu_data[current_encoder].encode_avctx,
-                                gpu_data[current_encoder].encode_codec,
-                                NULL);
-            fprintf(stderr,"NVENC: avcodec_open2=%d\n", ret);
+            if (ret >= 0) {
+                ret = avcodec_open2(gpu_data[current_encoder].encode_avctx,
+                                    gpu_data[current_encoder].encode_codec,
+                                    NULL);
+                fprintf(stderr,"NVENC: avcodec_open2=%d\n", ret);
+            }
+            if (ret < 0) {
+                char errormsg[MAX_MESSAGE_SIZE];
+                snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Open NVENC Encoder %d (%dx%d, error %d) - Restarting Service",
+                         current_encoder, output_width, output_height, ret);
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                _Exit(0);
+            }
 
             gpu_data[current_encoder].encode_av_frame = av_frame_alloc();
             gpu_data[current_encoder].encode_surface = av_frame_alloc();
+            if (!gpu_data[current_encoder].encode_av_frame || !gpu_data[current_encoder].encode_surface) {
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate NVENC Frames - Restarting Service");
+                _Exit(0);
+            }
 
             gpu_data[current_encoder].encode_av_frame->hw_frames_ctx = NULL;
             gpu_data[current_encoder].encode_av_frame->format = AV_PIX_FMT_NV12;
@@ -426,33 +513,22 @@ void *video_encode_thread_nvenc(void *context)
 
             ret = av_frame_get_buffer(gpu_data[current_encoder].encode_av_frame, GPU_BUFFERS);
             fprintf(stderr,"NVENC: av_frame_get_buffer=%d\n", ret);
-            ret = av_hwframe_get_buffer(gpu_data[current_encoder].encode_avctx->hw_frames_ctx,
-                                        gpu_data[current_encoder].encode_surface,
-                                        GPU_BUFFERS);
-            fprintf(stderr,"NVENC: av_hwframe_get_buffer=%d\n", ret);
+            if (ret >= 0) {
+                // the flags argument must be 0 (GPU_BUFFERS was passed here)
+                ret = av_hwframe_get_buffer(gpu_data[current_encoder].encode_avctx->hw_frames_ctx,
+                                            gpu_data[current_encoder].encode_surface,
+                                            0);
+                fprintf(stderr,"NVENC: av_hwframe_get_buffer=%d\n", ret);
+            }
+            if (ret < 0) {
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate NVENC Frame Buffers - Restarting Service");
+                _Exit(0);
+            }
 
             gpu_data[current_encoder].initialized = 1;
 
             fprintf(stderr,"\n\n\nDone initializing NVENC Hardware\n\n\n");
         } // !initialized
-
-        if (!video_encode_thread_running) {
-            while (msg) {
-                if (msg) {
-                    memory_return(core->raw_video_pool, msg->buffer);
-                    msg->buffer = NULL;
-                    if (msg->caption_buffer) {
-                        free(msg->caption_buffer);
-                        msg->caption_buffer = NULL;
-                        msg->caption_size = 0;
-                    }
-                    memory_return(core->fillet_msg_pool, msg);
-                    msg = NULL;
-                }
-                msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
-            }
-            goto cleanup_nvenc_video_encode_thread;
-        }
 
         uint8_t *video;
         int output_size;
@@ -481,13 +557,19 @@ void *video_encode_thread_nvenc(void *context)
                     source_splice_duration,
                     source_splice_duration_remaining);
 
-            syslog(LOG_INFO,"video_encode_thread_nvenc: incoming, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld\n",
-                   source_splice_point,
-                   source_splice_duration,
-                   source_splice_duration_remaining);
+            if (source_splice_point) {
+                syslog(LOG_INFO,"video_encode_thread_nvenc: incoming, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld\n",
+                       source_splice_point,
+                       source_splice_duration,
+                       source_splice_duration_remaining);
+            }
         }
 
         ret = av_frame_make_writable(gpu_data[current_encoder].encode_av_frame);
+        if (ret < 0) {
+            send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Prepare NVENC Frame - Restarting Service");
+            _Exit(0);
+        }
 
         if (source_splice_point == SPLICE_CUE_IN || source_splice_point == SPLICE_CUE_OUT) {
             char splicemsg[MAX_MESSAGE_SIZE];
@@ -505,13 +587,18 @@ void *video_encode_thread_nvenc(void *context)
                 send_signal(core, SIGNAL_FRAME_VIDEO_SPLICE, splicemsg);
             }
 
+            // nvenc forces the idr from pict_type (forced-idr=1); key_frame was removed
+            // from AVFrame - AV_FRAME_FLAG_KEY replaces it
             gpu_data[current_encoder].encode_surface->pict_type = AV_PICTURE_TYPE_I;
             gpu_data[current_encoder].encode_av_frame->pict_type = AV_PICTURE_TYPE_I;
-            gpu_data[current_encoder].encode_surface->key_frame = 1;
-            gpu_data[current_encoder].encode_av_frame->key_frame = 1;
+            gpu_data[current_encoder].encode_surface->flags |= AV_FRAME_FLAG_KEY;
+            gpu_data[current_encoder].encode_av_frame->flags |= AV_FRAME_FLAG_KEY;
         } else {
+            // (key_frame was never cleared after the first splice before)
             gpu_data[current_encoder].encode_surface->pict_type = AV_PICTURE_TYPE_NONE;
             gpu_data[current_encoder].encode_av_frame->pict_type = AV_PICTURE_TYPE_NONE;
+            gpu_data[current_encoder].encode_surface->flags &= ~AV_FRAME_FLAG_KEY;
+            gpu_data[current_encoder].encode_av_frame->flags &= ~AV_FRAME_FLAG_KEY;
         }
 
 
@@ -541,11 +628,14 @@ void *video_encode_thread_nvenc(void *context)
         uvbuf = (uint8_t*)frame->data[1];
 
         for (y = 0; y < output_height; y++) {
-            memcpy(&frame->data[0][y * frame->linesize[0]], ybuffersrc, frame->linesize[0]);
-            ybuffersrc += frame->width;
+            // copy one row of pixels - copying linesize[0] (>= width, padded) read past
+            // the end of the source buffer on the last row
+            memcpy(&frame->data[0][y * frame->linesize[0]], ybuffersrc, output_width);
+            ybuffersrc += output_width;
         }
         // nv12 format - interleaved chroma
         for (y = 0; y < ohhalf; y++) {
+            uvbuf = (uint8_t*)frame->data[1] + (y * frame->linesize[1]);   // honour the chroma stride
             for (x = 0; x < owhalf; x++) {
                 *uvbuf = *ubuffersrc;
                 uvbuf++;
@@ -558,17 +648,23 @@ void *video_encode_thread_nvenc(void *context)
 
         if (msg->caption_buffer) {
             //dataqueue_message_struct *caption_msg = (dataqueue_message_struct*)memory_take(core->fillet_msg_pool, sizeof(dataqueue_message_struct));
-            fprintf(stderr,"video_encode_thread_nvenc: processing caption buffer, size=%d\n", msg->caption_size);
+            if (core->cd->verbose) {
+                fprintf(stderr,"video_encode_thread_nvenc: processing caption buffer, size=%d\n", msg->caption_size);
+            }
 
+            // caption_buffer = 7 byte GA94 header + cc data + 1 marker byte
             int caption_size = msg->caption_size - 8;
-            AVFrameSideData *caption_data = av_frame_new_side_data(gpu_data[current_encoder].encode_surface,//av_frame,
-                                                                   AV_FRAME_DATA_A53_CC,
-                                                                   caption_size);
+            AVFrameSideData *caption_data = NULL;
+            if (caption_size > 0) {
+                caption_data = av_frame_new_side_data(gpu_data[current_encoder].encode_surface,//av_frame,
+                                                      AV_FRAME_DATA_A53_CC,
+                                                      caption_size);
+            }
 
             if (caption_data) {
                 caption_data->size = caption_size;
                 memcpy(caption_data->data, msg->caption_buffer+7, caption_size);
-            } else {
+            } else if (caption_size > 0) {
                 fprintf(stderr,"unable to save caption buffer\n");
             }
 
@@ -587,10 +683,17 @@ void *video_encode_thread_nvenc(void *context)
         ret = av_hwframe_transfer_data(gpu_data[current_encoder].encode_surface,
                                        gpu_data[current_encoder].encode_av_frame,
                                        0);
-
-        //fprintf(stderr,"\n\n\nav_hwframe_transfer_data=%d\n\n\n", ret);
-        ret = avcodec_send_frame(gpu_data[current_encoder].encode_avctx,
-                                 gpu_data[current_encoder].encode_surface);
+        if (ret < 0) {
+            fprintf(stderr,"video_encode_thread_nvenc: av_hwframe_transfer_data failed: %d\n", ret);
+            send_signal(core, SIGNAL_ENCODE_ERROR, "NVENC Frame Upload Error");
+        } else {
+            ret = avcodec_send_frame(gpu_data[current_encoder].encode_avctx,
+                                     gpu_data[current_encoder].encode_surface);
+            if (ret < 0) {
+                fprintf(stderr,"video_encode_thread_nvenc: avcodec_send_frame failed: %d\n", ret);
+                send_signal(core, SIGNAL_ENCODE_ERROR, "NVENC Encode Error");
+            }
+        }
 
         av_frame_remove_side_data(gpu_data[current_encoder].encode_surface, AV_FRAME_DATA_A53_CC);
         //fprintf(stderr,"done sending avcodec_send_frame:%d\n", ret);
@@ -604,9 +707,9 @@ void *video_encode_thread_nvenc(void *context)
             double ticks_per_frame_double = (double)90000.0/(double)output_fps;
             video_stream_struct *vstream = (video_stream_struct*)core->source_video_stream[0].video_stream;  // only one source stream
 
-            output_fps = (double)((double)msg->fps_num / (double)msg->fps_den);
-            if (output_fps > 0) {
-                ticks_per_frame_double = (double)90000.0/((double)msg->fps_num / (double)msg->fps_den);
+            if (msg->fps_num > 0 && msg->fps_den > 0) {
+                output_fps = (double)((double)msg->fps_num / (double)msg->fps_den);
+                ticks_per_frame_double = (double)90000.0/output_fps;
             }
 
             ret = avcodec_receive_packet(gpu_data[current_encoder].encode_avctx,
@@ -644,8 +747,10 @@ void *video_encode_thread_nvenc(void *context)
             }
 
             if (!found_splice) {
-                // for debugging
-                _Exit(0);
+                // this used to _Exit(0) the whole service - a packet whose pts is no longer
+                // in the signal window just carries no splice information
+                syslog(LOG_WARNING,"video_encode_thread_nvenc(%d): no splice information for pts %ld\n",
+                       current_encoder, gpu_data[current_encoder].encode_pkt->pts);
             }
 
             double opaque_double = gpu_data[current_encoder].encode_pkt->pts;
@@ -653,20 +758,19 @@ void *video_encode_thread_nvenc(void *context)
             int64_t dts = (int64_t)((double)gpu_data[current_encoder].frame_count_dts * (double)ticks_per_frame_double) + (int64_t)vstream->first_timestamp;
 
             if (pts < dts) {
-                fprintf(stderr,"\n\n\n\nvideo_encoder_thread_nvenc: PTS before DTS!!!!\n\n\n\n");
+                fprintf(stderr,"video_encoder_thread_nvenc: PTS before DTS!\n");
             }
 
-            fprintf(stderr,"video_encode_thread_nvenc: outgoing, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld\n",
-                    output_splice_point,
-                    output_splice_duration,
-                    output_splice_duration_remaining);
+            // these three were printed (and syslogged) for every encoded frame
+            if (output_splice_point) {
+                syslog(LOG_INFO,"video_encode_thread_nvenc: outgoing, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld\n",
+                       output_splice_point,
+                       output_splice_duration,
+                       output_splice_duration_remaining);
+            }
 
-            syslog(LOG_INFO,"video_encode_thread_nvenc: outgoing, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld\n",
-                   output_splice_point,
-                   output_splice_duration,
-                   output_splice_duration_remaining);
-
-            fprintf(stderr,"video_encode_thread_nvenc: receiving compressed Video Frame from NVENC Hardware(%d): %d  sourcepts:%f  pts:%ld  dts:%ld  ticks_per_frame:%f   output_fps:%.2f\n\n\n",
+            if (core->cd->verbose)
+            fprintf(stderr,"video_encode_thread_nvenc: receiving compressed Video Frame from NVENC Hardware(%d): %d  sourcepts:%f  pts:%ld  dts:%ld  ticks_per_frame:%f   output_fps:%.2f\n",
                     current_encoder,
                     gpu_data[current_encoder].encode_pkt->size,
                     opaque_double,
@@ -755,6 +859,26 @@ void *video_encode_thread_x265(void *context)
                 msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
             }
 
+            if (!video_encode_thread_running || !msg) {
+                // checked before the encoder init, which dereferenced msg (NULL at shutdown)
+                while (msg) {
+                    memory_return(core->raw_video_pool, msg->buffer);
+                    msg->buffer = NULL;
+                    if (msg->caption_buffer) {
+                        free(msg->caption_buffer);
+                        msg->caption_buffer = NULL;
+                        msg->caption_size = 0;
+                    }
+                    memory_return(core->fillet_msg_pool, msg);
+                    msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
+                }
+                goto cleanup_video_encode_thread;
+            }
+            if (msg->fps_num <= 0 || msg->fps_den <= 0) {
+                msg->fps_num = 30000;   // unknown frame rate - the encoders reject 0/0
+                msg->fps_den = 1001;
+            }
+
             int output_width = core->cd->transvideo_info[current_encoder].width;
             int output_height = core->cd->transvideo_info[current_encoder].height;
             uint32_t sar_width;
@@ -765,7 +889,15 @@ void *video_encode_thread_x265(void *context)
                 if (!x265_data[current_encoder].api) {
                     x265_data[current_encoder].api = x265_api_get(0);
                 }
+                if (!x265_data[current_encoder].api) {
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "x265 Library Not Available - Restarting Service");
+                    _Exit(0);
+                }
                 x265_data[current_encoder].param = x265_data[current_encoder].api->param_alloc();
+                if (!x265_data[current_encoder].param) {
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (x265) - Restarting Service");
+                    _Exit(0);
+                }
 
                 memset(x265_data[current_encoder].param, 0, sizeof(x265_param));
                 x265_param_default(x265_data[current_encoder].param);
@@ -909,6 +1041,10 @@ void *video_encode_thread_x265(void *context)
 
                 // start it up
                 x265_data[current_encoder].encoder = x265_data[current_encoder].api->encoder_open(x265_data[current_encoder].param);
+                if (!x265_data[current_encoder].encoder) {
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Open x265 Encoder - Restarting Service");
+                    _Exit(0);
+                }
                 x265_data[current_encoder].api->encoder_parameters(x265_data[current_encoder].encoder,
                                                                    x265_data[current_encoder].param);
 
@@ -916,19 +1052,6 @@ void *video_encode_thread_x265(void *context)
                                                              x265_data[current_encoder].pic_in);
 
                 fprintf(stderr,"status: hevc encoder initialized\n");
-            }
-
-            if (!video_encode_thread_running) {
-                while (msg) {
-                    if (msg) {
-                        memory_return(core->raw_video_pool, msg->buffer);
-                        msg->buffer = NULL;
-                        memory_return(core->fillet_msg_pool, msg);
-                        msg = NULL;
-                    }
-                    msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
-                }
-                goto cleanup_video_encode_thread;
             }
 
             uint8_t *video;
@@ -951,10 +1074,12 @@ void *video_encode_thread_x265(void *context)
             // if splice point- force intra frame
             // when duration is done- also force intra frame
             // keep track of splice duration remaining
-            fprintf(stderr,"VIDEO ENCODER: SPLICE POINT:%d  SPLICE DURATION: %ld  SPLICE DURATION REMAINING: %ld\n",
-                    splice_point,
-                    splice_duration,
-                    splice_duration_remaining);
+            if (core->cd->verbose || splice_point) {   // was printed for every frame
+                fprintf(stderr,"VIDEO ENCODER: SPLICE POINT:%d  SPLICE DURATION: %ld  SPLICE DURATION REMAINING: %ld\n",
+                        splice_point,
+                        splice_duration,
+                        splice_duration_remaining);
+            }
 
 
             x265_data[current_encoder].pic_in->colorSpace = X265_CSP_I420;
@@ -1082,6 +1207,12 @@ void *video_encode_thread_x265(void *context)
             if (msg) {
                 memory_return(core->raw_video_pool, msg->buffer);
                 msg->buffer = NULL;
+                if (msg->caption_buffer) {
+                    // not passed to x265 - this leaked for every frame with captions
+                    free(msg->caption_buffer);
+                    msg->caption_buffer = NULL;
+                    msg->caption_size = 0;
+                }
                 memory_return(core->fillet_msg_pool, msg);
                 msg = NULL;
             }
@@ -1090,7 +1221,16 @@ void *video_encode_thread_x265(void *context)
 
 cleanup_video_encode_thread:
 
-    //x265_data[current_encoder].api->encoder_close();
+    if (x265_data[current_encoder].api) {
+        if (x265_data[current_encoder].encoder) {
+            x265_data[current_encoder].api->encoder_close(x265_data[current_encoder].encoder);
+            x265_data[current_encoder].encoder = NULL;
+        }
+        if (x265_data[current_encoder].param) {
+            x265_data[current_encoder].api->param_free(x265_data[current_encoder].param);
+            x265_data[current_encoder].param = NULL;
+        }
+    }
 
     return NULL;
 }
@@ -1120,6 +1260,26 @@ void *video_encode_thread_x264(void *context)
                 msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
             }
 
+            if (!video_encode_thread_running || !msg) {
+                // checked before the encoder init, which dereferenced msg (NULL at shutdown)
+                while (msg) {
+                    memory_return(core->raw_video_pool, msg->buffer);
+                    msg->buffer = NULL;
+                    if (msg->caption_buffer) {
+                        free(msg->caption_buffer);
+                        msg->caption_buffer = NULL;
+                        msg->caption_size = 0;
+                    }
+                    memory_return(core->fillet_msg_pool, msg);
+                    msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
+                }
+                goto cleanup_video_encode_thread;
+            }
+            if (msg->fps_num <= 0 || msg->fps_den <= 0) {
+                msg->fps_num = 30000;   // unknown frame rate - the encoders reject 0/0
+                msg->fps_den = 1001;
+            }
+
             if (!x264_data[current_encoder].h) {
                 int output_width = core->cd->transvideo_info[current_encoder].width;
                 int output_height = core->cd->transvideo_info[current_encoder].height;
@@ -1138,10 +1298,13 @@ void *video_encode_thread_x264(void *context)
                 x264_data[current_encoder].param.i_csp = X264_CSP_I420;
                 x264_data[current_encoder].param.i_width = output_width;
                 x264_data[current_encoder].param.i_height = output_height;
-                x264_picture_alloc(&x264_data[current_encoder].pic,
-                                   x264_data[current_encoder].param.i_csp,
-                                   output_width,
-                                   output_height);
+                if (x264_picture_alloc(&x264_data[current_encoder].pic,
+                                       x264_data[current_encoder].param.i_csp,
+                                       output_width,
+                                       output_height) < 0) {
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (x264 picture) - Restarting Service");
+                    _Exit(0);
+                }
 
                 x264_data[current_encoder].param.b_interlaced = 0;
                 x264_data[current_encoder].param.b_fake_interlaced = 0;
@@ -1278,19 +1441,13 @@ void *video_encode_thread_x264(void *context)
                 }
 
                 x264_data[current_encoder].h = x264_encoder_open(&x264_data[current_encoder].param);
-            }
-
-            if (!video_encode_thread_running) {
-                while (msg) {
-                    if (msg) {
-                        memory_return(core->raw_video_pool, msg->buffer);
-                        msg->buffer = NULL;
-                        memory_return(core->fillet_msg_pool, msg);
-                        msg = NULL;
-                    }
-                    msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodevideo->input_queue[current_encoder]);
+                if (!x264_data[current_encoder].h) {
+                    char errormsg[MAX_MESSAGE_SIZE];
+                    snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Open x264 Encoder %d (%dx%d) - Restarting Service",
+                             current_encoder, output_width, output_height);
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                    _Exit(0);
                 }
-                goto cleanup_video_encode_thread;
             }
 
             uint8_t *video;
@@ -1309,10 +1466,12 @@ void *video_encode_thread_x264(void *context)
             // if splice point- force intra frame
             // when duration is done- also force intra frame
             // keep track of splice duration remaining
-            fprintf(stderr,"VIDEO ENCODER: SPLICE POINT:%d  SPLICE DURATION: %ld  SPLICE DURATION REMAINING: %ld\n",
-                    splice_point,
-                    splice_duration,
-                    splice_duration_remaining);
+            if (core->cd->verbose || splice_point) {   // was printed for every frame
+                fprintf(stderr,"VIDEO ENCODER: SPLICE POINT:%d  SPLICE DURATION: %ld  SPLICE DURATION REMAINING: %ld\n",
+                        splice_point,
+                        splice_duration,
+                        splice_duration_remaining);
+            }
 
             x264_data[current_encoder].pic.i_pts = msg->pts;
             x264_data[current_encoder].pic.i_dts = msg->dts;
@@ -1351,9 +1510,10 @@ void *video_encode_thread_x264(void *context)
                         caption_buffer[0] = 0xb5;
                         caption_buffer[1] = 0x00;
                         caption_buffer[2] = 0x31;
-                        if (msg->caption_size > MAX_SEI_PAYLOAD_SIZE) {
-                            msg->caption_size = MAX_SEI_PAYLOAD_SIZE;
-                            // log truncation
+                        // 3 bytes of itu-t t.35 header precede the caption data - clamping to
+                        // MAX_SEI_PAYLOAD_SIZE let the memcpy write 3 bytes past the buffer
+                        if (msg->caption_size > MAX_SEI_PAYLOAD_SIZE - 3) {
+                            msg->caption_size = MAX_SEI_PAYLOAD_SIZE - 3;
                         }
                         //fprintf(stderr,"status: encoding caption buffer\n");
                         memcpy(caption_buffer+3, msg->caption_buffer, msg->caption_size);
@@ -1397,7 +1557,7 @@ void *video_encode_thread_x264(void *context)
 
             x264_data[current_encoder].frame_count_pts++;
 
-            if (x264_data[current_encoder].i_nal > 0) {
+            if (x264_data[current_encoder].i_nal > 0 && output_size > 0) {
                 uint8_t *nal_buffer;
                 double output_fps = (double)30000.0/(double)1001.0;
                 double ticks_per_frame_double = (double)90000.0/(double)output_fps;
@@ -1441,6 +1601,10 @@ void *video_encode_thread_x264(void *context)
                     splice_duration_remaining = opaque_output->splice_duration_remaining;
                     opaque_int64 = opaque_output->frame_count_pts;
                     //int64_t opaque_int64 = (int64_t)x264_data[current_encoder].pic_out.opaque;
+                    // malloc'd per input frame above - this leaked one per encoded frame
+                    free(opaque_output);
+                    opaque_output = NULL;
+                    x264_data[current_encoder].pic_out.opaque = NULL;
                 }
                 double opaque_double = (double)opaque_int64;
 
@@ -1467,6 +1631,8 @@ cleanup_video_encode_thread:
     // planning to switch over to pools so this will not become an issue
     if (x264_data[current_encoder].h) {
         x264_encoder_close(x264_data[current_encoder].h);
+        x264_data[current_encoder].h = NULL;
+        x264_picture_clean(&x264_data[current_encoder].pic);   // from x264_picture_alloc
     }
 
     return NULL;
@@ -1484,18 +1650,23 @@ void copy_image_data_to_ffmpeg(uint8_t *source, int source_width, int source_hei
     uint8_t *vdst = (uint8_t*)source_frame->data[2];
     int shhalf = source_height / 2;
     int swhalf = source_width / 2;
+    // copy the visible width of each row - copying linesize bytes (the padded
+    // destination stride) read past the end of the packed source rows/buffer
+    int ycopy = (source_frame->linesize[0] < source_width) ? source_frame->linesize[0] : source_width;
+    int ucopy = (source_frame->linesize[1] < swhalf) ? source_frame->linesize[1] : swhalf;
+    int vcopy = (source_frame->linesize[2] < swhalf) ? source_frame->linesize[2] : swhalf;
     for (row = 0; row < source_height; row++) {
-        memcpy(ydst, ysrc, source_frame->linesize[0]);
+        memcpy(ydst, ysrc, ycopy);
         ysrc += source_width;
         ydst += source_frame->linesize[0];
     }
     for (row = 0; row < shhalf; row++) {
-        memcpy(udst, usrc, source_frame->linesize[1]);
+        memcpy(udst, usrc, ucopy);
         usrc += swhalf;
         udst += source_frame->linesize[1];
     }
     for (row = 0; row < shhalf; row++) {
-        memcpy(vdst, vsrc, source_frame->linesize[2]);
+        memcpy(vdst, vsrc, vcopy);
         vsrc += swhalf;
         vdst += source_frame->linesize[2];
     }
@@ -1513,11 +1684,20 @@ void *video_scale_thread(void *context)
     AVFrame *deinterlaced_frame = NULL;
     int i;
 
+    int scaler_width[MAX_TRANS_OUTPUTS];
+    int scaler_height[MAX_TRANS_OUTPUTS];
+
     deinterlaced_frame = av_frame_alloc();
+    if (!deinterlaced_frame) {
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (Video Scaler) - Restarting Service");
+        _Exit(0);
+    }
 
     for (i = 0; i < MAX_TRANS_OUTPUTS; i++) {
         output_scaler[i] = NULL;
         scaled_output[i].output_data[0] = NULL;
+        scaler_width[i] = 0;
+        scaler_height[i] = 0;
     }
 
     while (video_scale_thread_running) {
@@ -1529,12 +1709,14 @@ void *video_scale_thread(void *context)
 
         if (!video_scale_thread_running) {
             while (msg) {
-                if (msg) {
-                    memory_return(core->raw_video_pool, msg->buffer);
-                    msg->buffer = NULL;
-                    memory_return(core->fillet_msg_pool, msg);
-                    msg = NULL;
+                memory_return(core->raw_video_pool, msg->buffer);
+                msg->buffer = NULL;
+                if (msg->caption_buffer) {
+                    free(msg->caption_buffer);
+                    msg->caption_buffer = NULL;
+                    msg->caption_size = 0;
                 }
+                memory_return(core->fillet_msg_pool, msg);
                 msg = (dataqueue_message_struct*)dataqueue_take_back(core->scalevideo->input_queue);
             }
             goto cleanup_video_scale_thread;
@@ -1559,19 +1741,40 @@ void *video_scale_thread(void *context)
                 int video_frame_size = 3 * output_height * output_width / 2;
                 int row;
 
-                if (output_scaler[current_output] == NULL) {
-                    output_scaler[current_output] = sws_getContext(width, height, AV_PIX_FMT_YUV420P,
-                                                                   output_width, output_height, AV_PIX_FMT_YUV420P,
-                                                                   SWS_BICUBIC, NULL, NULL, NULL);
-                    av_image_alloc(scaled_output[current_output].output_data,
-                                   scaled_output[current_output].output_stride,
-                                   output_width, output_height, AV_PIX_FMT_YUV420P, 1);
+                if (output_scaler[current_output] == NULL ||
+                    scaler_width[current_output] != width ||
+                    scaler_height[current_output] != height) {
+                    // the scaler used to be created once with the first frame's size, so a
+                    // source resolution change kept scaling with the old input dimensions
+                    // (reading past the end of a smaller frame)
+                    output_scaler[current_output] = sws_getCachedContext(output_scaler[current_output],
+                                                                         width, height, AV_PIX_FMT_YUV420P,
+                                                                         output_width, output_height, AV_PIX_FMT_YUV420P,
+                                                                         SWS_BICUBIC, NULL, NULL, NULL);
+                    if (!scaled_output[current_output].output_data[0]) {
+                        if (av_image_alloc(scaled_output[current_output].output_data,
+                                           scaled_output[current_output].output_stride,
+                                           output_width, output_height, AV_PIX_FMT_YUV420P, 1) < 0) {
+                            scaled_output[current_output].output_data[0] = NULL;
+                        }
+                    }
+                    if (!output_scaler[current_output] || !scaled_output[current_output].output_data[0]) {
+                        char errormsg[MAX_MESSAGE_SIZE];
+                        snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Create Video Scaler %dx%d -> %dx%d - Restarting Service",
+                                 width, height, output_width, output_height);
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                        _Exit(0);
+                    }
+                    scaler_width[current_output] = width;
+                    scaler_height[current_output] = height;
                 }
 
-                fprintf(stderr,"video_scale_thread: output=%d, scaling output to %d x %d\n",
-                        current_output,
-                        output_width,
-                        output_height);
+                if (core->cd->verbose) {   // was printed for every frame and output
+                    fprintf(stderr,"video_scale_thread: output=%d, scaling output to %d x %d\n",
+                            current_output,
+                            output_width,
+                            output_height);
+                }
 
                 sws_scale(output_scaler[current_output],
                           (const uint8_t * const*)deinterlaced_frame->data,
@@ -1668,7 +1871,11 @@ void *video_scale_thread(void *context)
                         encode_msg->caption_buffer = msg->caption_buffer;
                     } else {
                         encode_msg->caption_buffer = (uint8_t*)malloc(encode_msg->caption_size);
-                        memcpy(encode_msg->caption_buffer, msg->caption_buffer, encode_msg->caption_size);
+                        if (encode_msg->caption_buffer) {
+                            memcpy(encode_msg->caption_buffer, msg->caption_buffer, encode_msg->caption_size);
+                        } else {
+                            encode_msg->caption_size = 0;   // drop the captions for this output
+                        }
                     }
                 } else {
                     encode_msg->caption_buffer = NULL;
@@ -1751,6 +1958,16 @@ void *video_monitor_thread(void *context)
                     video_monitor_time = VIDEO_MONITOR_DEAD_TIME;
                     total_video_monitor_dead_time += video_monitor_time;
 
+                    if (monitor_num <= 0 || monitor_den <= 0) {
+                        // unknown frame rate - 0/0 made frame_delta and dead_frames inf/nan
+                        // (an unbounded filler loop that drained the buffer pools)
+                        monitor_num = 30000;
+                        monitor_den = 1001;
+                    }
+                    if (!saved_video_frame || monitor_width <= 0 || monitor_height <= 0) {
+                        msg = (dataqueue_message_struct*)dataqueue_take_back(core->monitorvideo->input_queue);
+                        continue;
+                    }
                     frame_delta = (double)90000.0 / ((double)monitor_num / (double)monitor_den);
 
                     dead_frame_drift = (double)expected_dead_frames - (double)total_dead_frames;
@@ -1833,11 +2050,13 @@ void *video_monitor_thread(void *context)
                             prepare_msg->splice_duration = 0;//splice_duration;
                             prepare_msg->splice_duration_remaining = 0;//splice_duration_remaining;
 
-                            fprintf(stderr,"video_monitor_thread: total_dead_frames=%ld pts=%ld dts=%ld total=%ld\n",
-                                    total_dead_frames,
-                                    prepare_msg->pts,
-                                    prepare_msg->dts,
-                                    total_video_monitor_dead_time);
+                            if (core->cd->verbose) {
+                                fprintf(stderr,"video_monitor_thread: total_dead_frames=%ld pts=%ld dts=%ld total=%ld\n",
+                                        total_dead_frames,
+                                        prepare_msg->pts,
+                                        prepare_msg->dts,
+                                        total_video_monitor_dead_time);
+                            }
                             dataqueue_put_front(core->preparevideo->input_queue, prepare_msg);
                         } else {
                             fprintf(stderr,"FATAL ERROR: unable to obtain prepare_msg!!\n");
@@ -1877,19 +2096,24 @@ void *video_monitor_thread(void *context)
             if (!monitor_ready || ((width != monitor_width) || (height != monitor_height))) {
                 monitor_width = width;
                 monitor_height = height;
-                monitor_num = msg->fps_num;
-                monitor_den = msg->fps_den;
                 if (saved_video_frame) {
                     free(saved_video_frame);
                     saved_video_frame = NULL;
                 }
                 monitor_ready = 1;
             }
-            if (monitor_ready) {
+            if (msg->fps_num > 0 && msg->fps_den > 0) {
+                // follow frame rate changes too (was only updated on a resolution change)
+                monitor_num = msg->fps_num;
+                monitor_den = msg->fps_den;
+            }
+            if (monitor_ready && width > 0 && height > 0 && msg->buffer) {
                 if (!saved_video_frame) {
                     saved_video_frame = (uint8_t*)malloc((width*height*3)/2);
                 }
-                memcpy(saved_video_frame, msg->buffer, (width*height*3)/2);
+                if (saved_video_frame) {
+                    memcpy(saved_video_frame, msg->buffer, (width*height*3)/2);
+                }
             }
             monitor_anchor_dts = msg->dts;
             monitor_anchor_pts = msg->pts;
@@ -1898,11 +2122,13 @@ void *video_monitor_thread(void *context)
             monitor_aspect_num = msg->aspect_num;
             monitor_aspect_den = msg->aspect_den;
 
-            fprintf(stderr,"video_monitor_thread: passing through monitored video frame: %dx%d, pts=%ld, dts=%ld\n",
-                    monitor_width,
-                    monitor_height,
-                    monitor_anchor_pts,
-                    monitor_anchor_dts);
+            if (core->cd->verbose) {   // was printed for every frame
+                fprintf(stderr,"video_monitor_thread: passing through monitored video frame: %dx%d, pts=%ld, dts=%ld\n",
+                        monitor_width,
+                        monitor_height,
+                        monitor_anchor_pts,
+                        monitor_anchor_dts);
+            }
 
             if (dead_frames_triggered) {
                 // this will trigger the deinterlacer to flush and reinitialize
@@ -1956,9 +2182,15 @@ void *video_prepare_thread(void *context)
     opaque_struct *opaque_data = NULL;
     int thumbnail_count = 0;
     int av_sync_compromised = 0;
+    int deinterlacer_width = 0;
+    int deinterlacer_height = 0;
 
     source_frame = av_frame_alloc();
     deinterlaced_frame = av_frame_alloc();
+    if (!source_frame || !deinterlaced_frame || !filter_source || !filter_output) {
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Initialize Video Deinterlacer - Restarting Service");
+        _Exit(0);
+    }
 
 #define MAX_SETTINGS_SIZE 256
     char settings[MAX_SETTINGS_SIZE];
@@ -1972,12 +2204,14 @@ void *video_prepare_thread(void *context)
 
         if (!video_prepare_thread_running) {
             while (msg) {
-                if (msg) {
-                    memory_return(core->raw_video_pool, msg->buffer);
-                    msg->buffer = NULL;
-                    memory_return(core->fillet_msg_pool, msg);
-                    msg = NULL;
+                memory_return(core->raw_video_pool, msg->buffer);
+                msg->buffer = NULL;
+                if (msg->caption_buffer) {
+                    free(msg->caption_buffer);
+                    msg->caption_buffer = NULL;
+                    msg->caption_size = 0;
                 }
+                memory_return(core->fillet_msg_pool, msg);
                 msg = (dataqueue_message_struct*)dataqueue_take_back(core->preparevideo->input_queue);
             }
             goto cleanup_video_prepare_thread;
@@ -1987,6 +2221,18 @@ void *video_prepare_thread(void *context)
             int width = msg->width;
             int height = msg->height;
             int ready = 0;
+
+            if (deinterlacer_ready &&
+                (width != deinterlacer_width || height != deinterlacer_height)) {
+                // the graph and output_data were sized for the old resolution - a bigger
+                // frame was copied into the old buffer (heap overflow) and the buffer
+                // source rejects the frame. rebuild like a discontinuity
+                fprintf(stderr,"video_prepare_thread: source resolution changed %dx%d -> %dx%d, rebuilding deinterlacer\n",
+                        deinterlacer_width, deinterlacer_height, width, height);
+                syslog(LOG_INFO,"video_prepare_thread: source resolution changed %dx%d -> %dx%d, rebuilding deinterlacer\n",
+                       deinterlacer_width, deinterlacer_height, width, height);
+                msg->source_discontinuity = 1;
+            }
 
             if (msg->source_discontinuity) {
                 if (deinterlacer_ready) {
@@ -2010,6 +2256,28 @@ void *video_prepare_thread(void *context)
                 char scaler_params[32];
                 char *scaler_flags;
 
+                int graph_err = 0;
+
+                if (width <= 0 || height <= 0 || !msg->buffer) {
+                    memory_return(core->raw_video_pool, msg->buffer);
+                    msg->buffer = NULL;
+                    if (msg->caption_buffer) {
+                        free(msg->caption_buffer);
+                        msg->caption_buffer = NULL;
+                    }
+                    memory_return(core->fillet_msg_pool, msg);
+                    msg = NULL;
+                    continue;
+                }
+                if (msg->fps_num <= 0 || msg->fps_den <= 0) {
+                    msg->fps_num = 30000;   // a 0/0 time base makes the buffer source fail
+                    msg->fps_den = 1001;
+                }
+                if (msg->aspect_num <= 0 || msg->aspect_den <= 0) {
+                    msg->aspect_num = 1;
+                    msg->aspect_den = 1;
+                }
+
                 filter_inputs = avfilter_inout_alloc();
                 filter_outputs = avfilter_inout_alloc();
 
@@ -2028,22 +2296,30 @@ void *video_prepare_thread(void *context)
                          msg->fps_num,
                          msg->fps_den);
                 deinterlacer = avfilter_graph_alloc();
+                if (!deinterlacer || !filter_inputs || !filter_outputs) {
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (Video Deinterlacer) - Restarting Service");
+                    _Exit(0);
+                }
                 deinterlacer->nb_threads = 4;
 
                 fprintf(stderr,"settings=%s\n", settings);
 
-                avfilter_graph_create_filter(&deinterlacer_source,
-                                             filter_source,
-                                             "in",
-                                             settings,
-                                             NULL,
-                                             deinterlacer);
-                avfilter_graph_create_filter(&deinterlacer_output,
-                                             filter_output,
-                                             "out",
-                                             NULL,
-                                             pix_fmts,
-                                             deinterlacer);
+                graph_err = avfilter_graph_create_filter(&deinterlacer_source,
+                                                         filter_source,
+                                                         "in",
+                                                         settings,
+                                                         NULL,
+                                                         deinterlacer);
+                if (graph_err >= 0) {
+                    // (the old code passed pix_fmts as the opaque argument, which the
+                    //  buffersink ignores - its output is yuv420p from the buffer source)
+                    graph_err = avfilter_graph_create_filter(&deinterlacer_output,
+                                                             filter_output,
+                                                             "out",
+                                                             NULL,
+                                                             NULL,
+                                                             deinterlacer);
+                }
                 //av_free(params);
                 //params = NULL;
 
@@ -2061,48 +2337,61 @@ void *video_prepare_thread(void *context)
                 sprintf(scaler_params,"flags=%d",SWS_BICUBIC);
                 scaler_flags = av_strdup(scaler_params);
 
-                deinterlacer->scale_sws_opts = av_malloc(strlen(scaler_flags)+1);
-                strcpy(deinterlacer->scale_sws_opts, scaler_flags);
-                free(scaler_flags);
+                // (scaler_flags is av_strdup'd - it was released with free())
+                deinterlacer->scale_sws_opts = scaler_flags;
+                scaler_flags = NULL;
 
-                if (msg->fps_num == 60000 || msg->fps_num == 50000) {
-                    const char *filter_marked = "yadif=0:-1:1"; //best tradeoff performance vs quality
-                    avfilter_graph_parse_ptr(deinterlacer,
-                                             filter_marked,
-                                             &filter_inputs,
-                                             &filter_outputs,
-                                             NULL);
+                if (graph_err >= 0) {
+                    if (msg->fps_num == 60000 || msg->fps_num == 50000) {
+                        const char *filter_marked = "yadif=0:-1:1"; //best tradeoff performance vs quality
+                        graph_err = avfilter_graph_parse_ptr(deinterlacer,
+                                                             filter_marked,
+                                                             &filter_inputs,
+                                                             &filter_outputs,
+                                                             NULL);
 
-                } else {
-                    const char *filter_all = "yadif=0:-1:0"; //best tradeoff performance vs quality
-                    avfilter_graph_parse_ptr(deinterlacer,
-                                             filter_all,
-                                             &filter_inputs,
-                                             &filter_outputs,
-                                             NULL);
+                    } else {
+                        const char *filter_all = "yadif=0:-1:0"; //best tradeoff performance vs quality
+                        graph_err = avfilter_graph_parse_ptr(deinterlacer,
+                                                             filter_all,
+                                                             &filter_inputs,
+                                                             &filter_outputs,
+                                                             NULL);
 
+                    }
                 }
-                avfilter_graph_config(deinterlacer,
-                                      NULL);
+                if (graph_err >= 0) {
+                    graph_err = avfilter_graph_config(deinterlacer,
+                                                      NULL);
+                }
 
                 avfilter_inout_free(&filter_inputs);
                 avfilter_inout_free(&filter_outputs);
 
-                av_image_alloc(output_data,
-                               output_stride,
-                               width, height,
-                               AV_PIX_FMT_YUV420P,
-                               1);
+                if (graph_err >= 0) {
+                    graph_err = av_image_alloc(output_data,
+                                               output_stride,
+                                               width, height,
+                                               AV_PIX_FMT_YUV420P,
+                                               1);
+                }
+                if (graph_err < 0) {
+                    char errormsg[MAX_MESSAGE_SIZE];
+                    snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Configure Video Deinterlacer (%s, error %d) - Restarting Service",
+                             settings, graph_err);
+                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                    _Exit(0);
+                }
+                deinterlacer_width = width;
+                deinterlacer_height = height;
 
+                // (pkt_duration, pkt_pos, pkt_size, key_frame, channels and
+                //  channel_layout no longer exist in AVFrame)
                 source_frame->pts = AV_NOPTS_VALUE;
                 source_frame->pkt_dts = AV_NOPTS_VALUE;
-                source_frame->pkt_duration = 0;
-                source_frame->pkt_pos = -1;
-                source_frame->pkt_size = -1;
-                source_frame->key_frame = -1;
                 source_frame->sample_aspect_ratio = (AVRational){1,1};
-                source_frame->format = 0;
-                source_frame->extended_data = NULL;
+                source_frame->format = AV_PIX_FMT_YUV420P;
+                source_frame->extended_data = source_frame->data;
                 source_frame->color_primaries = AVCOL_PRI_BT709;
                 source_frame->color_trc = AVCOL_TRC_BT709;
                 source_frame->colorspace = AVCOL_SPC_BT709;
@@ -2117,23 +2406,32 @@ void *video_prepare_thread(void *context)
                 source_frame->linesize[1] = output_stride[1];
                 source_frame->linesize[2] = output_stride[2];
                 source_frame->linesize[3] = output_stride[3];
-                source_frame->channels = 0;
-                source_frame->channel_layout = 0;
 
                 deinterlacer_ready = 1;
             }
             source_frame->pts = msg->pts;
             source_frame->pkt_dts = msg->dts;
-            fprintf(stderr,"video_prepare_thread: source_frame->pts=%ld source_frame->pkt_dts=%ld\n",
-                    source_frame->pts, source_frame->pkt_dts);
+            if (core->cd->verbose) {
+                fprintf(stderr,"video_prepare_thread: source_frame->pts=%ld source_frame->pkt_dts=%ld\n",
+                        source_frame->pts, source_frame->pkt_dts);
+            }
             //source_frame->pkt_pts = msg->pts;
             source_frame->width = width;
             source_frame->height = height;
-            source_frame->interlaced_frame = msg->interlaced;
-            source_frame->top_field_first = msg->tff;
+            // interlaced_frame/top_field_first were replaced by frame flags
+            // (yadif=...:1 only deinterlaces frames flagged as interlaced)
+            source_frame->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+            if (msg->interlaced) {
+                source_frame->flags |= AV_FRAME_FLAG_INTERLACED;
+            }
+            if (msg->tff) {
+                source_frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+            }
 
             if (!opaque_data && (msg->caption_buffer || msg->splice_point)) {
                 opaque_data = (opaque_struct*)malloc(sizeof(opaque_struct));
+            }
+            if (opaque_data) {
                 if (msg->caption_buffer) {
                     opaque_data->caption_buffer = msg->caption_buffer;
                     opaque_data->caption_size = msg->caption_size;
@@ -2155,15 +2453,33 @@ void *video_prepare_thread(void *context)
                 source_frame->opaque = (void*)opaque_data;
                 opaque_data = NULL;
             } else {
+                // no captions/splice (or the malloc failed - the caption is dropped)
+                if (msg->caption_buffer) {
+                    free(msg->caption_buffer);
+                }
                 source_frame->opaque = NULL;
                 opaque_data = NULL;
             }
+            // ownership of the caption moved to the opaque data (or it was freed)
+            msg->caption_buffer = NULL;
+            msg->caption_size = 0;
 
             copy_image_data_to_ffmpeg(msg->buffer, width, height, source_frame);
 
             ready = av_buffersrc_add_frame_flags(deinterlacer_source,
                                                  source_frame,
                                                  AV_BUFFERSRC_FLAG_KEEP_REF);
+            if (ready < 0) {
+                // the frame never entered the graph - release the opaque data that was
+                // attached to it (it is only freed when a frame comes out of the sink)
+                opaque_struct *lost = (opaque_struct*)source_frame->opaque;
+                if (lost) {
+                    free(lost->caption_buffer);
+                    free(lost);
+                }
+                fprintf(stderr,"video_prepare_thread: av_buffersrc_add_frame_flags failed: %d\n", ready);
+            }
+            source_frame->opaque = NULL;
 
             while (video_prepare_thread_running) {
                 int retcode;
@@ -2171,8 +2487,9 @@ void *video_prepare_thread(void *context)
                 double av_sync_offset = 0;
 
                 retcode = av_buffersink_get_frame(deinterlacer_output, deinterlaced_frame);
-                if (retcode == AVERROR(EAGAIN) ||
-                    retcode == AVERROR(AVERROR_EOF)) {
+                // AVERROR(AVERROR_EOF) is a positive number and never matched, and any
+                // other error went on to process an empty frame
+                if (retcode < 0) {
                     output_ready = 0;
                     break;
                 }
@@ -2190,13 +2507,21 @@ void *video_prepare_thread(void *context)
                     }
 
                     thumbnail_count++;
-                    if (thumbnail_count == 150) {
+                    if (thumbnail_count >= 150 && thumbnail_scaler) {
                         dataqueue_message_struct *thumbnail_msg;
 
+                        thumbnail_count = 0;
                         thumbnail_output = (scale_struct*)malloc(sizeof(scale_struct));
-                        av_image_alloc(thumbnail_output->output_data,
-                                       thumbnail_output->output_stride,
-                                       THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, AV_PIX_FMT_YUV420P, 1);
+                        if (!thumbnail_output) {
+                            goto skip_thumbnail;
+                        }
+                        if (av_image_alloc(thumbnail_output->output_data,
+                                           thumbnail_output->output_stride,
+                                           THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, AV_PIX_FMT_YUV420P, 1) < 0) {
+                            free(thumbnail_output);
+                            thumbnail_output = NULL;
+                            goto skip_thumbnail;
+                        }
 
                         sws_scale(thumbnail_scaler,
                                   (const uint8_t * const*)deinterlaced_frame->data,
@@ -2216,6 +2541,7 @@ void *video_prepare_thread(void *context)
                         thumbnail_output = NULL;
                         thumbnail_count = 0;
                     }
+skip_thumbnail:
 
                     {
                         uint8_t *outputy;
@@ -2290,6 +2616,7 @@ void *video_prepare_thread(void *context)
                         av_sync_offset = (((double)deinterlaced_frame_count - (double)sync_frame_count)/(double)fps)*(double)1000.0;
                         sync_diff = (int64_t)deinterlaced_frame_count - (int64_t)sync_frame_count;
 
+                        if (core->cd->verbose)
                         fprintf(stderr,"video_prepare_thread: deinterlaced_frame_count=%ld sync_frame_count=%ld sync_diff=%ld (%.2fms) pkt_pts=%ld pkt_dts=%ld ft=%ld fps=%.2f\n",
                                 deinterlaced_frame_count,
                                 sync_frame_count,
@@ -2325,7 +2652,8 @@ void *video_prepare_thread(void *context)
 
                         if (sync_diff < -1) {
                             int max_repeat_count = (int)(((double)fps/(double)4)+0.5);
-                            int sync_diff_abs = abs(sync_diff);
+                            // sync_diff is int64 - abs() truncated it to int first
+                            int64_t sync_diff_abs = llabs(sync_diff);
                             int r;
                             if (max_repeat_count == 0) {
                                 max_repeat_count = 1;
@@ -2335,7 +2663,7 @@ void *video_prepare_thread(void *context)
                             }
                             for (r = 0; r < sync_diff_abs; r++) {
                                 char errormsg[MAX_MESSAGE_SIZE];
-                                snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Repeating Video Frame To Maintain A/V Sync (%d/%d)",
+                                snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Repeating Video Frame To Maintain A/V Sync (%d/%ld)",
                                          r+1, sync_diff_abs);
                                 send_signal(core, SIGNAL_FRAME_REPEAT, errormsg);
                                 uint8_t *repeated_buffer = (uint8_t*)memory_take(core->raw_video_pool, video_frame_size);
@@ -2426,8 +2754,8 @@ void *video_prepare_thread(void *context)
 
                             caption_size = opaque_data->caption_size;
                             caption_timestamp = opaque_data->caption_timestamp;
-                            if (caption_size > 0) {
-                                caption_buffer = (uint8_t*)malloc(caption_size+1);
+                            if (caption_size > 0 && opaque_data->caption_buffer &&
+                                (caption_buffer = (uint8_t*)malloc(caption_size+1)) != NULL) {
                                 memcpy(caption_buffer, opaque_data->caption_buffer, caption_size);
                                 scale_msg->caption_buffer = caption_buffer;
                                 scale_msg->caption_size = caption_size;
@@ -2446,6 +2774,7 @@ void *video_prepare_thread(void *context)
                             scale_msg->caption_timestamp = 0;
                             scale_msg->splice_point = 0;
                             scale_msg->splice_duration = 0;
+                            scale_msg->splice_duration_remaining = 0;   // was left as whatever the pooled message held
                         }
 
                         if (sync_diff > 1) {
@@ -2467,6 +2796,7 @@ void *video_prepare_thread(void *context)
                         }
 
                         if (scale_msg) {
+                            if (core->cd->verbose)
                             fprintf(stderr,"video_prepare_thread: sending video frame to scaler, pts=%ld, dts=%ld, aspect=%d:%d\n",
                                     scale_msg->pts,
                                     scale_msg->dts,
@@ -2501,15 +2831,15 @@ void *video_prepare_thread(void *context)
 
 cleanup_video_prepare_thread:
     if (deinterlacer_ready) {
-        av_free(deinterlacer->scale_sws_opts);
-        deinterlacer->scale_sws_opts = NULL;
-        avfilter_graph_free(&deinterlacer);
+        avfilter_graph_free(&deinterlacer);   // also frees scale_sws_opts
         deinterlacer_ready = 0;
         av_freep(&output_data[0]);
-        av_frame_free(&deinterlaced_frame);
-        av_frame_free(&source_frame);
-        sws_freeContext(thumbnail_scaler);
     }
+    // these were only released when the deinterlacer had been set up
+    av_frame_free(&deinterlaced_frame);
+    av_frame_free(&source_frame);
+    sws_freeContext(thumbnail_scaler);
+    thumbnail_scaler = NULL;
     return NULL;
 }
 
@@ -2540,6 +2870,10 @@ void *video_decode_thread(void *context)
     int i;
     int sum_of_decode_errors = 0;
     int output_frames = 0;
+    int converter_width = 0;
+    int converter_height = 0;
+    enum AVPixelFormat converter_format = AV_PIX_FMT_NONE;
+    int missing_splice_reported = 0;
 #if defined(ENABLE_GPU_DECODE)
     AVHWFramesContext *nvidia_frames_ctx = NULL;
     AVBufferRef *nvidia_device_ctx = NULL;
@@ -2568,7 +2902,13 @@ void *video_decode_thread(void *context)
 
     fprintf(stderr,"status: starting video decode thread: %d\n", video_decode_thread_running);
 
-    wbuffer = (uint8_t*)malloc(MAX_VIDEO_PES_BUFFER);
+    // + padding: the parser can hand the decoder a packet that points into wbuffer
+    // and the decoders read up to AV_INPUT_BUFFER_PADDING_SIZE past the end
+    wbuffer = (uint8_t*)malloc(MAX_VIDEO_PES_BUFFER + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!wbuffer) {
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (Video Decoder) - Restarting Service");
+        _Exit(0);
+    }
     while (video_decode_thread_running) {
         msg = (dataqueue_message_struct*)dataqueue_take_back(core->transvideo->input_queue);
         while (!msg && video_decode_thread_running) {
@@ -2577,7 +2917,7 @@ void *video_decode_thread(void *context)
         }
 
         if (!video_decode_thread_running) {
-            if (msg) {
+            while (msg) {
                 sorted_frame_struct *frame = (sorted_frame_struct*)msg->buffer;
                 if (frame) {
                     memory_return(core->compressed_video_pool, frame->buffer);
@@ -2586,7 +2926,7 @@ void *video_decode_thread(void *context)
                     frame = NULL;
                 }
                 memory_return(core->fillet_msg_pool, msg);
-                msg = NULL;
+                msg = (dataqueue_message_struct*)dataqueue_take_back(core->transvideo->input_queue);
             }
             goto cleanup_video_decoder_thread;
         }
@@ -2603,9 +2943,7 @@ void *video_decode_thread(void *context)
                         retcode = avcodec_receive_frame(decode_avctx, decode_av_frame);
                     }
                     memset(decode_error,0,sizeof(decode_error));
-                    fprintf(stderr,"video_decode_thread: closing decoder\n");
-                    avcodec_close(decode_avctx);
-                    fprintf(stderr,"video_decode_thread: removing decoder context\n");
+                    fprintf(stderr,"video_decode_thread: removing decoder context\n");   // (avcodec_close was removed from ffmpeg)
                     avcodec_free_context(&decode_avctx);
                     fprintf(stderr,"video_decode_thread: closing parser\n");
                     av_parser_close(decode_parser);
@@ -2622,6 +2960,9 @@ void *video_decode_thread(void *context)
                         sws_freeContext(decode_converter);
                         decode_converter = NULL;
                     }
+                    converter_width = 0;
+                    converter_height = 0;
+                    converter_format = AV_PIX_FMT_NONE;
                     if (output_data[0]) {
                         fprintf(stderr,"video_decode_thread: cleaning up output_data\n");
                         av_freep(&output_data[0]);
@@ -2641,7 +2982,7 @@ void *video_decode_thread(void *context)
                     } else if (frame->media_type == MEDIA_TYPE_H264) {
 #if defined(ENABLE_GPU_DECODE)
                         decode_codec = avcodec_find_decoder_by_name("h264_cuvid");
-                        snprintf(gpu_select_string,MAX_FILENAME_SIZE-1,"/dev/dri/card%d",core->cd->gpu);
+                        snprintf(gpu_select_string,MAX_FILENAME_SIZE-1,"%d",core->cd->gpu);   // cuda wants a device index
                         av_hwdevice_ctx_create(&nvidia_device_ctx, nvidia_type, gpu_select_string, NULL, 0);
 #else
                         decode_codec = avcodec_find_decoder(AV_CODEC_ID_H264);
@@ -2653,12 +2994,20 @@ void *video_decode_thread(void *context)
                         send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unknown Video Format - Restarting Service");
                         _Exit(0);
                     }
+                    if (!decode_codec) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Video Decoder Not Available In This FFmpeg Build - Restarting Service");
+                        _Exit(0);
+                    }
                     decode_avctx = avcodec_alloc_context3(decode_codec);
                     decode_parser = av_parser_init(decode_codec->id);
+                    if (!decode_avctx || !decode_parser) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate Video Decoder - Restarting Service");
+                        _Exit(0);
+                    }
 #if defined(ENABLE_GPU_DECODE)
                     decode_avctx->pix_fmt = AV_PIX_FMT_NV12;
                     decode_avctx->time_base = (AVRational){1001,30000};
-                    av_codec_set_pkt_timebase(decode_avctx, (AVRational){1001,30000});
+                    decode_avctx->pkt_timebase = (AVRational){1001,30000};   // av_codec_set_pkt_timebase() was removed
 
                     av_opt_set(decode_avctx->priv_data,"surfaces","16",0);
                     av_opt_set(decode_avctx->priv_data,"gpu","1",0);
@@ -2674,13 +3023,20 @@ void *video_decode_thread(void *context)
 
                     av_hwframe_ctx_init(decode_avctx->hw_frames_ctx);
 #endif
-                    avcodec_open2(decode_avctx, decode_codec, NULL);
+                    if (avcodec_open2(decode_avctx, decode_codec, NULL) < 0) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Open Video Decoder - Restarting Service");
+                        _Exit(0);
+                    }
                     decode_av_frame = av_frame_alloc();
 #if defined(ENABLE_GPU_DECODE)
                     nvidia_surface = av_frame_alloc();
                     nvidia_surface->format = AV_PIX_FMT_CUDA;
 #endif
                     decode_pkt = av_packet_alloc();
+                    if (!decode_av_frame || !decode_pkt) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate Video Decoder Frames - Restarting Service");
+                        _Exit(0);
+                    }
                     video_decoder_ready = 1;
                 }//!video_decoder_ready
 
@@ -2690,7 +3046,11 @@ void *video_decode_thread(void *context)
                 if (incoming_video_buffer_size > MAX_VIDEO_PES_BUFFER) {
                     incoming_video_buffer_size = MAX_VIDEO_PES_BUFFER;
                 }
+                if (incoming_video_buffer_size < 0) {
+                    incoming_video_buffer_size = 0;
+                }
                 memcpy(wbuffer, incoming_video_buffer, incoming_video_buffer_size);
+                memset(wbuffer + incoming_video_buffer_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
                 uint8_t *working_incoming_video_buffer = wbuffer;
                 int working_incoming_video_buffer_size = incoming_video_buffer_size;
 
@@ -2737,25 +3097,34 @@ void *video_decode_thread(void *context)
                         break;
                     }
 
-                    fprintf(stderr,"video_decode_thread: decode happy=%d, remaining=%d, size=%d, frame->pts=%ld, frame->full_time=%ld\n",
-                            decode_happy, working_incoming_video_buffer_size, decode_pkt->size,
-                            frame->pts, frame->full_time);
+                    if (core->cd->verbose) {   // printed for every parsed packet
+                        fprintf(stderr,"video_decode_thread: decode happy=%d, remaining=%d, size=%d, frame->pts=%ld, frame->full_time=%ld\n",
+                                decode_happy, working_incoming_video_buffer_size, decode_pkt->size,
+                                frame->pts, frame->full_time);
+                    }
 
                     working_incoming_video_buffer_size -= decode_happy;
                     working_incoming_video_buffer += decode_happy;
 
                     if (decode_pkt->size == 0) {
+                        if (decode_happy == 0) {
+                            // the parser consumed nothing and produced nothing - without
+                            // this the loop could spin forever on the same bytes
+                            break;
+                        }
                         continue;
                     }
 
                     decode_pkt->pts = frame->pts;
                     decode_pkt->dts = frame->full_time;  // this is the one that matters
 
-                    syslog(LOG_INFO,"video_decode_thread: incoming, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld, timestamp=%ld\n",
-                           frame->splice_point,
-                           frame->splice_duration,
-                           frame->splice_duration_remaining,
-                           frame->full_time);
+                    if (frame->splice_point || core->cd->verbose) {   // was syslogged for every packet
+                        syslog(LOG_INFO,"video_decode_thread: incoming, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld, timestamp=%ld\n",
+                               frame->splice_point,
+                               frame->splice_duration,
+                               frame->splice_duration_remaining,
+                               frame->full_time);
+                    }
 
                     /*
                     int c;
@@ -2792,7 +3161,9 @@ void *video_decode_thread(void *context)
 
                     sum_of_decode_errors = 0;
                     for (i = 0; i < decoded_framerate; i++) {
-                        sum_of_decode_errors += decode_error[rotating_decode_frame];
+                        // this summed decode_error[rotating_decode_frame] decoded_framerate
+                        // times instead of the window
+                        sum_of_decode_errors += decode_error[i];
                     }
                     decode_errors_per_second = (double)sum_of_decode_errors;
                     if (decoded_framerate > 0) {
@@ -2857,12 +3228,14 @@ void *video_decode_thread(void *context)
                             clock_gettime(CLOCK_MONOTONIC, &core->video_decode_time);
                         }
 
-                        is_frame_interlaced = decode_av_frame->interlaced_frame;
-                        is_frame_tff = decode_av_frame->top_field_first;
+                        // interlaced_frame/top_field_first were replaced by frame flags
+                        is_frame_interlaced = (decode_av_frame->flags & AV_FRAME_FLAG_INTERLACED) ? 1 : 0;
+                        is_frame_tff = (decode_av_frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? 1 : 0;
                         source_format = decode_av_frame->format;
                         frame_height = decode_av_frame->height;
                         frame_width = decode_av_frame->width;
 
+                        if (core->cd->verbose)
                         fprintf(stderr,"video_decode_thread: decoded video frame successfully (%ld), resolution %dx%d (aspect %d:%d) interlaced:%d (tff:%d)\n",
                                 decoder_frame_count,
                                 frame_width, frame_height,
@@ -2871,8 +3244,10 @@ void *video_decode_thread(void *context)
                                 is_frame_interlaced,
                                 is_frame_tff);
 
-                        if (frame_width > 3840 &&
-                            frame_height > 2160) {
+                        // either dimension too big (was &&) or nothing decoded
+                        if (frame_width > 3840 ||
+                            frame_height > 2160 ||
+                            frame_width <= 0 || frame_height <= 0) {
                             send_signal(core, SIGNAL_DECODE_ERROR, "Video Decode Error");
                             decode_error[rotating_decode_frame] = 1;
                             if (decoded_framerate > 0) {
@@ -2928,12 +3303,35 @@ void *video_decode_thread(void *context)
                         source_stride[3] = decode_av_frame->linesize[3];
 
                         if (source_format != output_format) {
-                            if (!decode_converter) {
+                            if (!decode_converter ||
+                                converter_width != frame_width ||
+                                converter_height != frame_height ||
+                                converter_format != source_format) {
+                                // rebuild when the source changes - output_data was sized for the
+                                // first frame and the rows below are copied with the new size
+                                if (decode_converter) {
+                                    sws_freeContext(decode_converter);
+                                    decode_converter = NULL;
+                                }
+                                if (output_data[0]) {
+                                    av_freep(&output_data[0]);
+                                }
                                 decode_converter = sws_getContext(frame_width, frame_height, source_format,
                                                                   frame_width, frame_height, output_format,
                                                                   SWS_BICUBIC,
                                                                   NULL, NULL, NULL); // no dither specified
-                                av_image_alloc(output_data, output_stride, frame_width, frame_height, output_format, 1);
+                                if (!decode_converter ||
+                                    av_image_alloc(output_data, output_stride, frame_width, frame_height, output_format, 1) < 0) {
+                                    char errormsg[MAX_MESSAGE_SIZE];
+                                    snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Convert Video Format %s (%dx%d) - Restarting Service",
+                                             av_get_pix_fmt_name(source_format) ? av_get_pix_fmt_name(source_format) : "unknown",
+                                             frame_width, frame_height);
+                                    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                                    _Exit(0);
+                                }
+                                converter_width = frame_width;
+                                converter_height = frame_height;
+                                converter_format = source_format;
                             }
 
                             sws_scale(decode_converter,
@@ -2977,16 +3375,26 @@ void *video_decode_thread(void *context)
                             // caption data is present
                             uint8_t *buffer;
                             int buffer_size;
-                            int caption_elements;
+                            int caption_elements = 0;
 
                             buffer = (uint8_t*)caption_data->data;
                             if (buffer) {
                                 buffer_size = caption_data->size;
                                 caption_elements = buffer_size / 3;
+                                if (caption_elements > 31) {
+                                    // cc_count is a 5 bit field - more would corrupt the flags
+                                    caption_elements = 31;
+                                    buffer_size = 31 * 3;
+                                }
 
                                 // ffmpeg doesn't return the caption buffer with the header information
 #define CAPTION_HEADER_SIZE 7
-                                caption_buffer = (uint8_t*)malloc(buffer_size+CAPTION_HEADER_SIZE);
+                                // header + data + the trailing 0xff marker byte (the old
+                                // allocation had no room for the marker and wrote it 2 bytes
+                                // past the end of the buffer)
+                                caption_buffer = (uint8_t*)malloc(buffer_size+CAPTION_HEADER_SIZE+1);
+                            }
+                            if (buffer && caption_buffer) {
                                 caption_buffer[0] = 0x47;  // this is the GA94 tag
                                 caption_buffer[1] = 0x41;
                                 caption_buffer[2] = 0x39;
@@ -2999,8 +3407,10 @@ void *video_decode_thread(void *context)
                                        buffer_size);
 
                                 caption_size = buffer_size+CAPTION_HEADER_SIZE;
-                                fprintf(stderr,"video_decode_thread: caption found - %d\n", buffer_size);
-                                caption_buffer[caption_size+1] = 0xff;
+                                if (core->cd->verbose) {
+                                    fprintf(stderr,"video_decode_thread: caption found - %d\n", buffer_size);
+                                }
+                                caption_buffer[caption_size] = 0xff;   // marker bits
                                 caption_size++;
                                 caption_timestamp = decode_av_frame->pkt_dts;
                             } else {
@@ -3009,7 +3419,7 @@ void *video_decode_thread(void *context)
                                 caption_timestamp = 0;
                             }
                         } else {
-                            fprintf(stderr,"video_decode_thread: no caption buffer\n");
+                            // (this was printed for every frame without captions)
                             caption_buffer = NULL;
                             caption_size = 0;
                             caption_timestamp = 0;
@@ -3027,9 +3437,11 @@ void *video_decode_thread(void *context)
                             prepare_msg->dts = decode_av_frame->pkt_dts;
 #endif
 
-                            fprintf(stderr,"video_decode_thread: pts=%ld pkt_dts=%ld\n",
-                                    decode_av_frame->pts,
-                                    decode_av_frame->pkt_dts);
+                            if (core->cd->verbose) {
+                                fprintf(stderr,"video_decode_thread: pts=%ld pkt_dts=%ld\n",
+                                        decode_av_frame->pts,
+                                        decode_av_frame->pkt_dts);
+                            }
 
                             if (!is_frame_interlaced) {
                                 prepare_msg->tff = 1;
@@ -3059,11 +3471,14 @@ void *video_decode_thread(void *context)
                             }
 
                             if (!found_splice) {
-                                for (lookup = 0; lookup < MAX_DECODE_SIGNAL_WINDOW; lookup++) {
-                                    fprintf(stderr,"unable to find output timestamp, looking for %ld but found %ld\n",
-                                            decode_av_frame->pkt_dts, signal_data[lookup].pts);
+                                // this printed the whole window and then _Exit(0)'d the service
+                                // without an error notification. a frame whose timestamp is not in
+                                // the window just has no splice information
+                                if (!missing_splice_reported) {
+                                    syslog(LOG_WARNING,"video_decode_thread: unable to find output timestamp %ld in the signal window\n",
+                                           decode_av_frame->pkt_dts);
+                                    missing_splice_reported = 1;
                                 }
-                                _Exit(0);
                             } else {
                                 for (lookup = 0; lookup < MAX_DECODE_SIGNAL_WINDOW; lookup++) {
                                     if (signal_data[lookup].pts != 0) {
@@ -3089,11 +3504,13 @@ void *video_decode_thread(void *context)
                                         splice_point = SPLICE_CUE_IN;
                                     }
                                 }
-                                syslog(LOG_INFO,"video_decode_thread: outgoing, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld, timestamp=%ld\n",
-                                       splice_point,
-                                       splice_duration,
-                                       splice_duration_remaining,
-                                       decode_av_frame->pkt_dts);
+                                if (splice_point || core->cd->verbose) {   // was syslogged for every frame
+                                    syslog(LOG_INFO,"video_decode_thread: outgoing, splice_point=%d, splice_duration=%ld, splice_duration_remaining=%ld, timestamp=%ld\n",
+                                           splice_point,
+                                           splice_duration,
+                                           splice_duration_remaining,
+                                           decode_av_frame->pkt_dts);
+                                }
                             }
                             last_splice_duration = splice_duration;
 
@@ -3106,17 +3523,29 @@ void *video_decode_thread(void *context)
                             // ffmpeg does this inverse because of the 1/X
                             prepare_msg->fps_num = decode_avctx->framerate.num;
                             prepare_msg->fps_den = decode_avctx->framerate.den;
-                            if (decode_avctx->framerate.den > 0) {
-                                decoded_framerate = (int)(((double)decode_avctx->framerate.num / (double)decode_avctx->framerate.den)+0.5f);
-                            } else {
-                                decoded_framerate = 30;
+                            if (prepare_msg->fps_num <= 0 || prepare_msg->fps_den <= 0) {
+                                // unknown (0/0) - every later stage divides by this
+                                prepare_msg->fps_num = 30000;
+                                prepare_msg->fps_den = 1001;
+                            }
+                            decoded_framerate = (int)(((double)prepare_msg->fps_num / (double)prepare_msg->fps_den)+0.5f);
+                            // decode_error[] has MAX_DECODE_SIGNAL_WINDOW entries and is indexed
+                            // modulo decoded_framerate
+                            if (decoded_framerate < 1) {
+                                decoded_framerate = 1;
+                            } else if (decoded_framerate > MAX_DECODE_SIGNAL_WINDOW) {
+                                decoded_framerate = MAX_DECODE_SIGNAL_WINDOW;
+                            }
+                            if (rotating_decode_frame >= decoded_framerate) {
+                                rotating_decode_frame = 0;
                             }
 
-                            fprintf(stderr,"video_decode_thread: fps=%d/%d, framerate.den=%d framerate.num=%d ticks_per_frame=%d\n",
-                                    prepare_msg->fps_num, prepare_msg->fps_den,
-                                    decode_avctx->framerate.den,
-                                    decode_avctx->framerate.num,
-                                    decode_avctx->ticks_per_frame);
+                            if (core->cd->verbose) {   // ticks_per_frame was removed from AVCodecContext
+                                fprintf(stderr,"video_decode_thread: fps=%d/%d, framerate.den=%d framerate.num=%d\n",
+                                        prepare_msg->fps_num, prepare_msg->fps_den,
+                                        decode_avctx->framerate.den,
+                                        decode_avctx->framerate.num);
+                            }
 
                             prepare_msg->aspect_num = decode_avctx->sample_aspect_ratio.num;
                             prepare_msg->aspect_den = decode_avctx->sample_aspect_ratio.den;
@@ -3160,7 +3589,6 @@ cleanup_video_decoder_thread:
     core->reinitialize_decoder = 0;
     video_decoder_ready = 0;
     if (decode_avctx) {
-        avcodec_close(decode_avctx);
         avcodec_free_context(&decode_avctx);
     }
     if (decode_parser) {
@@ -3186,59 +3614,83 @@ cleanup_video_decoder_thread:
     return NULL;
 }
 
+static void video_thread_start_failed(fillet_app_struct *core, const char *which)
+{
+    char errormsg[MAX_MESSAGE_SIZE];
+    snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Start %s Thread - Restarting Service", which);
+    fprintf(stderr,"error: %s\n", errormsg);
+    send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+    _Exit(0);
+}
+
 int start_video_transcode_threads(fillet_app_struct *core)
 {
     int num_outputs = core->cd->num_outputs;
     int i;
-
-    video_encode_thread_running = 1;
+    void *(*encode_thread)(void*) = NULL;
 
     // for now we don't allow mixing the video codec across the streams
     // mixing will come later once i get some other things figured out
     if (core->cd->transvideo_info[0].video_codec == STREAM_TYPE_HEVC) {
-        for (i = 0; i < num_outputs; i++) {
-            thread_start_struct *start;
-            start = (thread_start_struct*)malloc(sizeof(thread_start_struct));
-            start->index = i;
-            start->core = core;
 #if defined(ENABLE_GPU)
-            pthread_create(&video_encode_thread_id[i], NULL, video_encode_thread_nvenc, (void*)start);
+        encode_thread = video_encode_thread_nvenc;
 #else
-            pthread_create(&video_encode_thread_id[i], NULL, video_encode_thread_x265, (void*)start);
+        encode_thread = video_encode_thread_x265;
 #endif
-        }
     } else if (core->cd->transvideo_info[0].video_codec == STREAM_TYPE_H264) {
-        for (i = 0; i < num_outputs; i++) {
-            thread_start_struct *start;
-            start = (thread_start_struct*)malloc(sizeof(thread_start_struct));
-            start->index = i;
-            start->core = core;
 #if defined(ENABLE_GPU)
-            pthread_create(&video_encode_thread_id[i], NULL, video_encode_thread_nvenc, (void*)start);
+        encode_thread = video_encode_thread_nvenc;
 #else
-            pthread_create(&video_encode_thread_id[i], NULL, video_encode_thread_x264, (void*)start);
+        encode_thread = video_encode_thread_x264;
 #endif
-        }
     } else {
         fprintf(stderr,"error: unknown video encoder selected! fail!\n");
-        //signal-unsupported video encoder type
+        // (this used to _Exit without telling anyone)
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unsupported Video Encoder Selected - Restarting Service");
         _Exit(0);
     }
 
+    // a partially started pipeline can not work - the failures below restart the
+    // service like the other fatal errors (the return values were ignored before)
+    video_encode_thread_running = 1;
+    for (i = 0; i < num_outputs; i++) {
+        thread_start_struct *start;
+        start = (thread_start_struct*)malloc(sizeof(thread_start_struct));
+        if (!start) {
+            video_thread_start_failed(core, "Video Encode");
+        }
+        start->index = i;
+        start->core = core;
+        if (pthread_create(&video_encode_thread_id[i], NULL, encode_thread, (void*)start) != 0) {
+            free(start);
+            video_thread_start_failed(core, "Video Encode");
+        }
+    }
+
     video_thumbnail_thread_running = 1;
-    pthread_create(&video_thumbnail_thread_id, NULL, video_thumbnail_thread, (void*)core);
+    if (pthread_create(&video_thumbnail_thread_id, NULL, video_thumbnail_thread, (void*)core) != 0) {
+        video_thread_start_failed(core, "Video Thumbnail");
+    }
 
     video_monitor_thread_running = 1;
-    pthread_create(&video_monitor_thread_id, NULL, video_monitor_thread, (void*)core);
+    if (pthread_create(&video_monitor_thread_id, NULL, video_monitor_thread, (void*)core) != 0) {
+        video_thread_start_failed(core, "Video Monitor");
+    }
 
     video_prepare_thread_running = 1;
-    pthread_create(&video_prepare_thread_id, NULL, video_prepare_thread, (void*)core);
+    if (pthread_create(&video_prepare_thread_id, NULL, video_prepare_thread, (void*)core) != 0) {
+        video_thread_start_failed(core, "Video Prepare");
+    }
 
     video_scale_thread_running = 1;
-    pthread_create(&video_scale_thread_id, NULL, video_scale_thread, (void*)core);
+    if (pthread_create(&video_scale_thread_id, NULL, video_scale_thread, (void*)core) != 0) {
+        video_thread_start_failed(core, "Video Scale");
+    }
 
     video_decode_thread_running = 1;
-    pthread_create(&video_decode_thread_id, NULL, video_decode_thread, (void*)core);
+    if (pthread_create(&video_decode_thread_id, NULL, video_decode_thread, (void*)core) != 0) {
+        video_thread_start_failed(core, "Video Decode");
+    }
 
     return 0;
 }
@@ -3248,17 +3700,20 @@ int stop_video_transcode_threads(fillet_app_struct *core)
     int num_outputs = core->cd->num_outputs;
     int i;
 
+    // stop in pipeline order (decode -> monitor -> prepare -> scale -> encode) so no
+    // stage keeps feeding a queue whose consumer has already exited (scale used to
+    // be stopped before prepare/monitor)
     video_decode_thread_running = 0;
     pthread_join(video_decode_thread_id, NULL);
 
-    video_scale_thread_running = 0;
-    pthread_join(video_scale_thread_id, NULL);
+    video_monitor_thread_running = 0;
+    pthread_join(video_monitor_thread_id, NULL);
 
     video_prepare_thread_running = 0;
     pthread_join(video_prepare_thread_id, NULL);
 
-    video_monitor_thread_running = 0;
-    pthread_join(video_monitor_thread_id, NULL);
+    video_scale_thread_running = 0;
+    pthread_join(video_scale_thread_id, NULL);
 
     video_thumbnail_thread_running = 0;
     pthread_join(video_thumbnail_thread_id, NULL);

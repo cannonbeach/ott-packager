@@ -62,11 +62,15 @@ typedef struct _dataqueue_message_struct_ {
 extern "C" {
 #endif
 
-    void *dataqueue_create();
+    void *dataqueue_create(void);
     int dataqueue_destroy(void *queue);
     int dataqueue_get_size(void *queue);
+    int dataqueue_count(void *queue);
+    int dataqueue_reset(void *queue);
     int dataqueue_put_front(void *queue, dataqueue_message_struct *message);
+    int dataqueue_put_back(void *queue, dataqueue_message_struct *message);
     dataqueue_message_struct *dataqueue_take_back(void *queue);
+    dataqueue_message_struct *dataqueue_take_front(void *queue);
 
 #if defined(__cplusplus)
 }

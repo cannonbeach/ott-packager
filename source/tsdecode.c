@@ -57,6 +57,29 @@ static void *send_frame_context = NULL;
 
 static pthread_mutex_t pmt_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static int is_audio_sample(int sample_type)
+{
+    return (sample_type == STREAM_TYPE_AAC || sample_type == STREAM_TYPE_AC3 || sample_type == STREAM_TYPE_MPEG);
+}
+
+// hands a decoded sample to the registered callback, unless the source only
+// provides the other kind of media (repackaging: video and audio come from
+// separate sources, and a source usually carries both)
+static int deliver_frame(transport_data_struct *tsdata, uint8_t *sample, int sample_size, int sample_type, uint32_t sample_flags,
+                         int64_t pts, int64_t dts, int64_t last_pcr, int source, int sub_source, char *lang_tag, void *context)
+{
+    if (!send_frame_func) {
+        return 0;
+    }
+    if (tsdata->media_filter == TS_MEDIA_VIDEO && is_audio_sample(sample_type)) {
+        return 0;
+    }
+    if (tsdata->media_filter == TS_MEDIA_AUDIO && !is_audio_sample(sample_type)) {
+        return 0;
+    }
+    return send_frame_func(sample, sample_size, sample_type, sample_flags, pts, dts, last_pcr, source, sub_source, lang_tag, context);
+}
+
 void register_frame_callback(int (*cbfn)(uint8_t *sample, int sample_size, int sample_type, uint32_t sample_flags, int64_t pts, int64_t dts, int64_t last_pcr, int source, int sub_source, char *lang_tag, void *context), void *context)
 {
     send_frame_func = cbfn;
@@ -126,8 +149,17 @@ static int decode_pmt_table(pat_table_struct *master_pat_table, pmt_table_struct
          }
      }
      if (!pmt_found) {
+         if (pmt_count >= MAX_PMT_PIDS) {
+             // table full - the old code wrote one entry past master_pmt_table[]
+             pthread_mutex_unlock(&pmt_lock);
+             return -1;
+         }
          current_pmt_index = pmt_count;
          master_pat_table->pmt_table_entries++;
+     }
+     if (pmt_data_size < 13 || pmt_data_size > MAX_TABLE_SIZE) {
+         pthread_mutex_unlock(&pmt_lock);
+         return -1;
      }
 
      current_pmt_table = (pmt_table_struct *)&master_pmt_table[current_pmt_index];
@@ -142,6 +174,11 @@ static int decode_pmt_table(pat_table_struct *master_pat_table, pmt_table_struct
      current_pmt_table->program_info_length = program_info_length;
      current_pmt_table->pmt_version = pmt_version;
      current_pmt_table->audio_stream_count = 0;
+     // a new version of the table replaces the old one - these used to keep
+     // growing on every pmt version change until they ran off the end of
+     // the MAX_STREAMS sized arrays
+     current_pmt_table->stream_count = 0;
+     current_pmt_table->descriptor_count = 0;
 
      if (pmt_data_size <= MAX_TABLE_SIZE) {
          memcpy(current_pmt_table->pmt_data, pmt_data, pmt_data_size);
@@ -168,17 +205,19 @@ static int decode_pmt_table(pat_table_struct *master_pat_table, pmt_table_struct
           descriptor_size = *(pdata+1);
 
           if (descriptor_size < 0 ||
-              descriptor_size > program_info_length) {
+              descriptor_size + 2 > program_info_length) {
               backup_caller(2000, 504, 0, 0, 0, 0, backup_context);
 
               pthread_mutex_unlock(&pmt_lock);
               return -1;
           }
 
-          current_pmt_table->descriptor_id[descriptor_count] = descriptor;
-          current_pmt_table->descriptor_size[descriptor_count] = descriptor_size;
-          current_pmt_table->descriptor_count++;
-          descriptor_count++;
+          if (descriptor_count < MAX_STREAMS) {
+              current_pmt_table->descriptor_id[descriptor_count] = descriptor;
+              current_pmt_table->descriptor_size[descriptor_count] = descriptor_size;
+              current_pmt_table->descriptor_count++;
+              descriptor_count++;
+          }
 
           if (descriptor == PMT_DESCRIPTOR_PRIVATE1) {
               backup_caller(2000, 601, descriptor, current_pid, 0, 0, backup_context);
@@ -206,7 +245,9 @@ static int decode_pmt_table(pat_table_struct *master_pat_table, pmt_table_struct
          return -1;
      }
 
-     while (pmt_remaining > 2) {
+     // pmt_remaining counts the es loop bytes only (the crc is not included),
+     // each entry needs at least 5 bytes
+     while (pmt_remaining >= 5 && stream_count < MAX_STREAMS) {
           int current_stream_type = *(pdata+0);
           int current_stream_pid = (int)(*(pdata+1) << 8) | (int)*(pdata+2);
           int pmt_info_length;
@@ -220,6 +261,10 @@ static int decode_pmt_table(pat_table_struct *master_pat_table, pmt_table_struct
 
           current_stream_pid = current_stream_pid & 0x1fff;
           pmt_info_length = (((int)*(pdata+3) << 8) | (int)*(pdata+4)) & 0x0fff;
+          if (pmt_info_length + 5 > pmt_remaining) {
+              // es_info_length runs past the end of the table - corrupt
+              break;
+          }
 
           current_pmt_table->stream_pid[stream_count] = current_stream_pid;
           current_pmt_table->stream_type[stream_count] = current_stream_type;
@@ -301,11 +346,13 @@ _redo_decode:
 
                local_tag = *(pdata+tag_index);
                local_tag_size = *(pdata+tag_index+1);
+               if (tag_index + 2 + local_tag_size > pmt_info_length) {
+                   // descriptor runs past es_info_length - corrupt, stop here
+                   break;
+               }
                tag_index += 2;
                local_count -= local_tag_size;
                local_count -= 2;
-
-               fprintf(stderr,"PMT TABLE LOCAL TAG: 0x%x  WAITING:%d\n", local_tag, waiting_for_descriptor);
 
                if (local_tag == STREAM_DESCRIPTOR_IDENTIFIER) {
                     for (h = 0; h < local_tag_size; h++) {
@@ -431,6 +478,25 @@ _redo_decode:
      return 0;
 }
 
+// frees the per-stream PES assembly buffers and the structure itself
+void free_transport_data(transport_data_struct *tsdata)
+{
+     int each_pmt;
+     int stream;
+
+     if (!tsdata) {
+          return;
+     }
+     // buffers are only allocated for stream indexes < MAX_STREAMS (pid_count < stream_count)
+     for (each_pmt = 0; each_pmt < MAX_PMT_PIDS; each_pmt++) {
+          for (stream = 0; stream < MAX_STREAMS; stream++) {
+               free(tsdata->master_pmt_table[each_pmt].data_engine[stream].buffer);
+               tsdata->master_pmt_table[each_pmt].data_engine[stream].buffer = NULL;
+          }
+     }
+     free(tsdata);
+}
+
 int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_data_struct *tsdata, int stream_select)
 {
      int packet_num;
@@ -500,6 +566,12 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                          adaptation_size = 183;
                     } else {
                          adaptation_size = *(pdata+0);
+                         if (adaptation_size > 182) {
+                              // adaptation_field_length must leave room for at least one payload
+                              // byte - anything larger is corrupt and would make every read below
+                              // run past the end of this packet
+                              goto continue_packet_processing;
+                         }
                     }
                     if (adaptation_size > 0) {
                          discontinuity_flag = !!(*(pdata+1) & 0x80);
@@ -566,13 +638,15 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                    break;
                                }
                            }
-                           if (current_pid == scte35_pid && scte35_pid != 0) {
-                               int acquired_data_so_far = pdata - pdata_initial;
+                           // end of this 188 byte packet - nothing below may read past it
+                           // (the splice_insert component loop could read ~1.5KB beyond it)
+                           const uint8_t *scte35_end = pdata_initial + 184;
+                           if (current_pid == scte35_pid && scte35_pid != 0 && pdata + 15 <= scte35_end) {
                                unsigned short section_size = ((*(pdata+2) << 8) + *(pdata+3)) & 0x0fff;
                                unsigned char table_id = pdata[1];
                                int protocol_version = pdata[4];
 
-                               int64_t pts_adjustment = ((int64_t)(pdata[5] & 0x01) << 32) | (int64_t)(pdata[6] << 24) | (int64_t)(pdata[7] << 16) | (int64_t)(pdata[8] << 8) | (int64_t)pdata[9];
+                               int64_t pts_adjustment = ((int64_t)(pdata[5] & 0x01) << 32) | ((int64_t)pdata[6] << 24) | ((int64_t)pdata[7] << 16) | ((int64_t)pdata[8] << 8) | (int64_t)pdata[9];
                                int cw_index = pdata[10];
                                int tier = ((*(pdata+11) << 4) | ((*(pdata+12) & 0xf0) >> 4)) & 0x0fff;
                                int splice_command_length = (((*(pdata+12) & 0x0f) << 8) + *(pdata+13)) & 0x0fff;
@@ -595,17 +669,20 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                       splice_command_type,
                                       pts_adjustment);
 
+#define SCTE35_NEED(n) do { if (splice + (n) > scte35_end) { syslog(LOG_WARNING,"decode_packets: scte35 splice_insert truncated - ignoring\n"); goto scte35_done; } } while (0)
                                if (splice_command_type == 0x05) {  // splice insert
                                    uint8_t *splice = (uint8_t*)pdata+15;
-                                   splice_event_id = (int64_t)(splice[0] << 24) |
-                                       (int64_t)(splice[1] << 16) |
-                                       (int64_t)(splice[2] << 8) |
+                                   SCTE35_NEED(5);
+                                   splice_event_id = ((int64_t)splice[0] << 24) |
+                                       ((int64_t)splice[1] << 16) |
+                                       ((int64_t)splice[2] << 8) |
                                        (int64_t)splice[3];
                                    cancel_indicator = !!(splice[4] & 0x80);       // cancel_indicator- bottom 7-bits reserved
                                    syslog(LOG_INFO,"decode_packets: scte35 splice_event_id: %ld 0x%lx cancel:%d\n",
                                           splice_event_id, splice_event_id, cancel_indicator);
                                    splice += 5;
                                    if (!cancel_indicator) {
+                                       SCTE35_NEED(1);
                                        out_of_network_indicator = !!(splice[0] & 0x80);
                                        int program_splice_flag = !!(splice[0] & 0x40);
                                        int duration_flag = !!(splice[0] & 0x20);
@@ -626,8 +703,11 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                        splice++;
                                        if (program_splice_flag == 1 && splice_immediate_flag == 0) {
                                            // splice time table
-                                           int time_specified_flag = !!(splice[0] & 0x80);
+                                           int time_specified_flag;
+                                           SCTE35_NEED(1);
+                                           time_specified_flag = !!(splice[0] & 0x80);
                                            if (time_specified_flag) {
+                                               SCTE35_NEED(5);
                                                pts_time = (((int64_t)(splice[0]) & 0x01) << 32) +
                                                    (((int64_t)(splice[1]) << 24)) +
                                                    (((int64_t)(splice[2]) << 16)) +
@@ -641,17 +721,25 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                            }
                                        } else if (program_splice_flag == 0) {
                                            // component_count
-                                           int component_count = splice[0];
+                                           int component_count;
                                            int c;
+                                           SCTE35_NEED(1);
+                                           component_count = splice[0];
                                            //syslog(LOG_INFO,"SCTE35: COMPONENT COUNT: %d\n", component_count);
                                            splice++;
                                            for (c = 0; c < component_count; c++) {
-                                               int component_tag = splice[0];
+                                               int component_tag;
+                                               SCTE35_NEED(1);
+                                               component_tag = splice[0];
+                                               (void)component_tag;
                                                splice++;
                                                if (splice_immediate_flag == 0) {
-                                                   int time_specified_flag = !!(splice[0] & 0x80);
+                                                   int time_specified_flag;
+                                                   SCTE35_NEED(1);
+                                                   time_specified_flag = !!(splice[0] & 0x80);
                                                    if (time_specified_flag) {
                                                        int64_t pts_time;
+                                                       SCTE35_NEED(5);
                                                        pts_time = (((int64_t)(splice[0]) & 0x01) << 32) +
                                                            (((int64_t)(splice[1]) << 24)) +
                                                            (((int64_t)(splice[2]) << 16)) +
@@ -668,6 +756,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                        }
                                        if (duration_flag) {
                                            // break_duration()
+                                           SCTE35_NEED(5);
                                            auto_return = !!(splice[0] & 0x80);
                                            pts_duration = (((int64_t)(splice[0]) & 0x01) << 32) +
                                                (((int64_t)(splice[1]) << 24)) +
@@ -683,6 +772,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                        }
                                        int avail_num;
                                        int avails_expected;
+                                       SCTE35_NEED(4);
                                        unique_program_id = (int)(splice[0] << 8) | (int)(splice[1]);
                                        avail_num = splice[2];
                                        avails_expected = splice[3];
@@ -715,7 +805,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                        scte35_data->cancel = cancel_indicator;
                                        scte35_data->out_of_network_indicator = out_of_network_indicator;
 
-                                       send_frame_func((uint8_t*)scte35_data, sizeof(scte35_data_struct), STREAM_TYPE_SCTE35, 1,
+                                       deliver_frame(tsdata, (uint8_t*)scte35_data, sizeof(scte35_data_struct), STREAM_TYPE_SCTE35, 1,
                                                        0, // pts
                                                        0, // dts
                                                        0, // PCR
@@ -728,6 +818,9 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                        scte35_data = NULL;
                                    }
                                } // splice_command_type == 0x05
+scte35_done:
+                               ;
+#undef SCTE35_NEED
                            }
                        }
 
@@ -738,7 +831,13 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                unsigned short section_size;
                                int pmt_version_input;
                                int table_id;
+                               if (acquired_data_so_far + unit_size + 8 > 184) {
+                                   // pointer field points outside of this packet - corrupt
+                                   goto continue_packet_processing;
+                               }
                                pdata += unit_size;
+                               // the bytes after the pointer field were counted as available before
+                               acquired_data_so_far += unit_size;
                                table_id = pdata[1];
 
                                section_size = ((*(pdata+2) << 8) + *(pdata+3)) & 0x0fff;
@@ -816,15 +915,13 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                            crc32_length = crc_position - 1;
                                            if (crc_position > 4 && crc_position < 1020) {
                                                uint32_t pmt_crc2;
-                                               uint8_t *crcdata = (uint8_t*)&tsdata->pmt_data[crc_position];
 
-                                               pmt_crc1 = (uint32_t*)crcdata;
-
+                                               (void)pmt_crc1;
                                                calculated_crc = getcrc32(&tsdata->pmt_data[1], crc32_length);
                                                calculated_crc ^= 0xffffffff;
                                                calculated_crc = htonl(calculated_crc);
 
-                                               pmt_crc2 = (uint32_t)*pmt_crc1;
+                                               memcpy(&pmt_crc2, &tsdata->pmt_data[crc_position], sizeof(pmt_crc2));  // (unaligned)
                                                pmt_crc2 ^= 0xffffffff;
 
                                                if (pmt_crc2 == calculated_crc) {
@@ -850,8 +947,15 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                    if (tsdata->master_pmt_table[each_pmt].stream_pid[pid_count] == current_pid) {
                                        int last_cc;
                                        int pes_length;
-                                       int check0 = *(pdata+6);
-                                       int check1 = *(pdata+7);
+                                       int check0;
+                                       int check1;
+
+                                       if (184 - (int)(pdata - pdata_initial) < 9) {
+                                           // no room for a pes header in this packet - corrupt
+                                           goto continue_packet_processing;
+                                       }
+                                       check0 = *(pdata+6);
+                                       check1 = *(pdata+7);
 
                                        if (tsdata->master_pmt_table[each_pmt].data_engine[pid_count].data_index > 0) {
                                            unsigned char *video_frame;
@@ -909,7 +1013,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                                                  0,
                                                                  backup_context);
                                                }
-                                               send_frame_func(video_frame, video_frame_size, STREAM_TYPE_MPEG2, is_intra,
+                                               deliver_frame(tsdata, video_frame, video_frame_size, STREAM_TYPE_MPEG2, is_intra,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].pts,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].dts,
                                                                0, // PCR
@@ -919,7 +1023,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                                                send_frame_context);
                                            } else if (stream_type == 0x0f) {
                                                uint8_t *audio_frame = (unsigned char*)tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer;
-                                               send_frame_func(audio_frame, video_frame_size, STREAM_TYPE_AAC, 1,
+                                               deliver_frame(tsdata, audio_frame, video_frame_size, STREAM_TYPE_AAC, 1,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].pts,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].dts,
                                                                0, // PCR
@@ -929,7 +1033,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                                                send_frame_context);
                                            } else if (stream_type == 0x81) {
                                                uint8_t *audio_frame = (unsigned char*)tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer;
-                                               send_frame_func(audio_frame, video_frame_size, STREAM_TYPE_AC3, 1,
+                                               deliver_frame(tsdata, audio_frame, video_frame_size, STREAM_TYPE_AC3, 1,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].pts,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].dts,
                                                                0, // PCR
@@ -939,7 +1043,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                                                send_frame_context);
                                            } else if (stream_type == 0x01 || stream_type == 0x03 || stream_type == 0x04) {
                                                uint8_t *audio_frame = (unsigned char*)tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer;
-                                               send_frame_func(audio_frame, video_frame_size, STREAM_TYPE_MPEG, 1,
+                                               deliver_frame(tsdata, audio_frame, video_frame_size, STREAM_TYPE_MPEG, 1,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].pts,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].dts,
                                                                0, // PCR
@@ -972,7 +1076,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
 
                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].video_frame_count++;
 
-                                               send_frame_func(video_frame, video_frame_size, STREAM_TYPE_HEVC, is_intra,
+                                               deliver_frame(tsdata, video_frame, video_frame_size, STREAM_TYPE_HEVC, is_intra,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].pts,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].dts,
                                                                0, // PCR
@@ -1004,7 +1108,7 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
 
                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].video_frame_count++;
 
-                                               send_frame_func(video_frame, video_frame_size, STREAM_TYPE_H264, is_intra,
+                                               deliver_frame(tsdata, video_frame, video_frame_size, STREAM_TYPE_H264, is_intra,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].pts,
                                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].dts,
                                                                0, // PCR
@@ -1051,7 +1155,8 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                        int remaining_samples = 0;
 
                                        pes_header_size = *(pdata+8);
-                                       if (pes_header_size > 184) {
+                                       if (pes_header_size > 184 ||
+                                           9 + pes_header_size > 184 - (int)(pdata - pdata_initial)) {
                                            backup_caller(2000, 916, current_pid, 0, 0, 0, backup_context);
                                            goto continue_packet_processing;
                                        }
@@ -1154,6 +1259,10 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                            }
                                            if (!tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer) {
                                                tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer = (unsigned char *)malloc(MAX_BUFFER_SIZE);
+                                               if (!tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer) {
+                                                   tsdata->master_pmt_table[each_pmt].data_engine[pid_count].data_index = 0;
+                                                   goto continue_packet_processing;
+                                               }
                                            }
                                            if (remaining_samples <= MAX_BUFFER_SIZE) {
                                                memcpy(tsdata->master_pmt_table[each_pmt].data_engine[pid_count].buffer, pdata, remaining_samples);
@@ -1168,6 +1277,11 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
 
                          if (current_pid == 0) {
                               int unit_size = *(pdata+0);
+                              int pat_available = 184 - (int)(pdata - pdata_initial) - unit_size;
+                              if (pat_available < 13) {
+                                  // pointer field outside of the packet or no room for a pat - corrupt
+                                  goto continue_packet_processing;
+                              }
                               pdata += unit_size;
                               unsigned char table_id = *(pdata+1);
                               unsigned short section_size = ((*(pdata+2) << 8) + *(pdata+3)) & 0x0fff;
@@ -1182,8 +1296,33 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                               int look_for_pmt_table;
                               int pat_program_number;
 
+                              // section_length covers 5 header bytes + 4n program entries + 4 byte crc.
+                              // section_size is unsigned: the old "section_size -= 9" wrapped for
+                              // a short/corrupt section and the loop below then wrote ~16K entries
+                              // into pmt_pid_index[MAX_PMT_PIDS] (heap overflow)
+                              if (table_id != 0x00 || section_size < 9 || (int)section_size + 4 > pat_available) {
+                                  goto continue_packet_processing;
+                              }
+                              {
+                                  uint32_t pat_crc;
+                                  uint32_t calculated_pat_crc;
+
+                                  // same crc convention as the pmt (data starts at pdata[1])
+                                  calculated_pat_crc = getcrc32(pdata + 1, (int)section_size - 1);
+                                  calculated_pat_crc ^= 0xffffffff;
+                                  calculated_pat_crc = htonl(calculated_pat_crc);
+                                  memcpy(&pat_crc, pdata + section_size, sizeof(pat_crc));
+                                  pat_crc ^= 0xffffffff;
+                                  if (pat_crc != calculated_pat_crc) {
+                                      backup_caller(2000, 101, calculated_pat_crc, 0, 0, 0, backup_context);
+                                      goto continue_packet_processing;
+                                  }
+                              }
                               section_size -= 9;
                               section_entries = section_size / 4;
+                              if (section_entries > MAX_PMT_PIDS) {
+                                  section_entries = MAX_PMT_PIDS;
+                              }
                               entry_index = 9;
 
                               version_number = (*(pdata+6) & 0x1E) >> 1;
@@ -1247,8 +1386,9 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                    tsdata->pmt_pid_count = 0;
                                    memset(tsdata->pmt_decoded, 0, sizeof(tsdata->pmt_decoded));
                                    for (program_index = 0; program_index < tsdata->pat_program_count; program_index++) {
-                                        pat_program_number = (unsigned long)(((unsigned long)*(pdata+entry_index) >> 8) +
-                                                                             (unsigned long)*(pdata+entry_index+1));
+                                        // (was ">> 8", which dropped the high byte - program 256 looked like the NIT)
+                                        pat_program_number = (int)(((unsigned int)*(pdata+entry_index) << 8) |
+                                                                   (unsigned int)*(pdata+entry_index+1));
 
                                         if (pat_program_number == 0) {
                                             backup_caller(2000, 300, 0, 0, 0, 0, backup_context);
@@ -1258,8 +1398,10 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                              pmt_pid = pmt_pid & 0x1fff;
 
                                              backup_caller(2000, 200, pmt_pid, 0, 0, 0, backup_context);
-                                             tsdata->pmt_pid_index[tsdata->pmt_pid_count] = pmt_pid;
-                                             tsdata->pmt_pid_count++;
+                                             if (tsdata->pmt_pid_count < MAX_PMT_PIDS) {
+                                                 tsdata->pmt_pid_index[tsdata->pmt_pid_count] = pmt_pid;
+                                                 tsdata->pmt_pid_count++;
+                                             }
                                         }
                                         entry_index += 4;
                                    }
@@ -1283,31 +1425,40 @@ int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_d
                                    if (tsdata->pmt_table_acquired > 0 &&
                                        tsdata->pmt_table_acquired < MAX_TABLE_SIZE &&
                                        tsdata->pmt_table_expected > 0) {
-                                        int pmt_bytes_remaining = tsdata->pmt_table_expected - tsdata->pmt_table_acquired;
+                                        // the whole section is pointer(1) + 3 header bytes + section_length,
+                                        // i.e. pmt_table_expected + 4 bytes of pmt_data
+                                        int pmt_bytes_remaining = (tsdata->pmt_table_expected + 4) - tsdata->pmt_table_acquired;
 
-                                        if (tsdata->pmt_table_acquired + acquired_data_so_far > MAX_TABLE_SIZE) {
+                                        if (acquired_data_so_far > pmt_bytes_remaining) {
                                              acquired_data_so_far = pmt_bytes_remaining;
                                         }
-                                        memcpy(&tsdata->pmt_data[tsdata->pmt_table_acquired], pdata, acquired_data_so_far);
-                                        tsdata->pmt_table_acquired += acquired_data_so_far;
+                                        if (tsdata->pmt_table_acquired + acquired_data_so_far > MAX_TABLE_SIZE) {
+                                             acquired_data_so_far = MAX_TABLE_SIZE - tsdata->pmt_table_acquired;
+                                        }
+                                        if (acquired_data_so_far > 0) {
+                                             memcpy(&tsdata->pmt_data[tsdata->pmt_table_acquired], pdata, acquired_data_so_far);
+                                             tsdata->pmt_table_acquired += acquired_data_so_far;
+                                        }
 
-                                        if (tsdata->pmt_table_acquired >= tsdata->pmt_table_expected) {
+                                        if (tsdata->pmt_table_acquired >= tsdata->pmt_table_expected + 4 ||
+                                            tsdata->pmt_table_acquired >= MAX_TABLE_SIZE) {
                                              unsigned short crc_position;
                                              unsigned long crc32_length;
-                                             unsigned long *pmt_crc1;
-                                             unsigned long calculated_crc;
+                                             uint32_t calculated_crc;
 
                                              tsdata->pmt_data_size = tsdata->pmt_table_expected;
                                              crc_position = ((tsdata->pmt_data[2] << 8) + tsdata->pmt_data[3]) & 0x0fff;
                                              crc32_length = crc_position - 1;
                                              if (crc_position > 4 && crc_position < 1020) {
-                                                  unsigned long pmt_crc2;
+                                                  uint32_t pmt_crc2;
 
-                                                  pmt_crc1 = (unsigned long*)&tsdata->pmt_data[crc_position];
+                                                  // was read through an (8 byte) unsigned long*, so the
+                                                  // comparison included 4 bytes past the crc and multi
+                                                  // packet pmts essentially never matched
                                                   calculated_crc = getcrc32(&tsdata->pmt_data[1], crc32_length);
                                                   calculated_crc ^= 0xffffffff;
                                                   calculated_crc = htonl(calculated_crc);
-                                                  pmt_crc2 = (unsigned long)*pmt_crc1;
+                                                  memcpy(&pmt_crc2, &tsdata->pmt_data[crc_position], sizeof(pmt_crc2));
                                                   pmt_crc2 ^= 0xffffffff;
 
                                                   if (pmt_crc2 == calculated_crc) {

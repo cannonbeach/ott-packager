@@ -23,31 +23,30 @@
 console.log('Server-side code running');
 
 const { createLogger, transports, format } = require('winston');
-var exec = require('child_process').exec;
-var os = require('os');
-var networkInterfaces = os.networkInterfaces( );
+const { execFile } = require('child_process');
+const os = require('os');
 const express = require('express');
 const readLastLines = require('read-last-lines');
-var bodyParser = require('body-parser');
+const bodyParser = require('body-parser');
 const fs = require('fs');
 const smi = require('node-nvidia-smi');
+const path = require('path');
 const app = express();
-var path = require('path');
+
+const networkInterfaces = os.networkInterfaces();
 
 app.use(bodyParser.json());
 
 // serve files from the public directory
-app.use(express.static('public'));
+app.use(express.static(path.join(__dirname, 'public')));
 
 const logfilename = '/var/log/eventlog.log';
 
 const logger = createLogger({
     format: format.json(),
     transports: [
-        new transports.File( {
-            filename: logfilename,
-            json: true,
-            colorize: true
+        new transports.File({
+            filename: logfilename
         })
     ]
 });
@@ -56,63 +55,216 @@ const scanFolder = '/var/tmp/scan';
 const configFolder = '/var/tmp/configs';
 const statusFolder = '/var/tmp/status';
 const apacheFolder = '/var/www/html';
-const logFolder = '/var/log';
+
+const listenPort = 8080;
+
+// docker and ffprobe are run without a shell (execFile), so nothing taken from a
+// request or a config file is ever interpreted by /bin/sh
+const commandTimeoutMs = 120000;
+const scanTimeoutMs = 30000;
+
+[scanFolder, configFolder, statusFolder].forEach(dir => {
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+    } catch (err) {
+        console.error('unable to create ' + dir + ': ' + err.message);
+    }
+});
 
 function getExtension(filename) {
     var i = filename.lastIndexOf('.');
     return (i < 0) ? '' : filename.substr(i);
 }
 
-function seconds_since_epoch(){ return Math.floor( Date.now() / 1000 ) }
+function seconds_since_epoch() { return Math.floor(Date.now() / 1000); }
 
-// start the express web server listening on 8080
-app.listen(8080, () => {
-    console.log('listening on 8080');
-});
+function safeJSONParse(text, what) {
+    try {
+        return JSON.parse(text);
+    } catch (err) {
+        console.error('invalid JSON in ' + (what || 'data') + ': ' + err.message);
+        return null;
+    }
+}
 
-function getNewestFile(dir, regexp) {
-    newest = null;
-    files = fs.readdirSync(dir)
-    one_matched = 0
-    for (i = 0; i < files.length; i++) {
-        if (regexp.test(files[i]) == false) {
-            continue;
-        } else if (one_matched == 0) {
-            newest = files[i];
-            one_matched = 1;
-            continue;
+function readJSONFile(filename) {
+    try {
+        return safeJSONParse(fs.readFileSync(filename, 'utf8'), filename);
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            console.error('unable to read ' + filename + ': ' + err.message);
         }
+        return null;
+    }
+}
 
-        f1_time = fs.statSync(files[i]).mtime.getTime();
-        f2_time = fs.statSync(newest).mtime.getTime();
-        if (f1_time > f2_time) {
-            newest = files[i]
+// write to a temporary file and rename it, so a reader never sees a partial file
+function writeFileAtomic(filename, data, callback) {
+    var tmpname = filename + '.tmp' + process.pid;
+    fs.writeFile(tmpname, data, (err) => {
+        if (err) {
+            callback(err);
+            return;
+        }
+        fs.rename(tmpname, filename, (err2) => {
+            if (err2) {
+                fs.unlink(tmpname, () => {});
+            }
+            callback(err2);
+        });
+    });
+}
+
+function safeUnlink(filename) {
+    try {
+        fs.unlinkSync(filename);
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            console.error('unable to remove ' + filename + ': ' + err.message);
         }
     }
+}
 
-    if (newest != null) {
-        return (dir + '/' + newest);
+function escapeHtml(value) {
+    if (value === undefined || value === null) {
+        return '';
+    }
+    return String(value).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+
+function sendStatus(res, status) {
+    var retdata = JSON.stringify({ status: status });
+    console.log(retdata);
+    res.send(retdata);
+}
+
+function report_error(message) {
+    console.error(message);
+    logger.error({ message: message, source: 'webapp' });
+}
+
+function runCommand(file, args, timeoutMs, callback) {
+    console.log('running: ' + file + ' ' + args.join(' '));
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, callback);
+}
+
+//---------------------------------------------------------------------------
+// validation of values that end up on a command line or in a file name
+//---------------------------------------------------------------------------
+
+// a service is addressed by its position in the list (1, 2, ...) or by its
+// service number (the config file name, seconds since epoch)
+function validServiceId(uid) {
+    return /^[0-9]{1,12}$/.test(String(uid));
+}
+
+function validIpPort(value) {
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(String(value));
+    if (!m) {
+        return false;
+    }
+    for (var i = 1; i <= 4; i++) {
+        if (parseInt(m[i], 10) > 255) {
+            return false;
+        }
+    }
+    var port = parseInt(m[5], 10);
+    return (port >= 1 && port <= 65535);
+}
+
+function validInterface(value) {
+    // linux interface names: at most 15 characters, no '/' or white space
+    return /^[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,14}$/.test(String(value));
+}
+
+function validDirectory(value) {
+    var dir = String(value);
+    if (!/^\/[A-Za-z0-9_.\/-]*$/.test(dir)) {
+        return false;
+    }
+    if (dir.split('/').some(part => part === '..' || part === '.')) {
+        return false;
+    }
+    return path.normalize(dir) !== '/';
+}
+
+function validManifestName(value) {
+    return /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/.test(String(value));
+}
+
+function validResolution(value) {
+    return /^[0-9]{2,4}x[0-9]{2,4}$/.test(String(value));
+}
+
+// integer within limits, or null
+function intInRange(value, min, max) {
+    if (value === undefined || value === null || !/^\s*-?[0-9]+\s*$/.test(String(value))) {
+        return null;
+    }
+    var v = parseInt(value, 10);
+    if (isNaN(v) || v < min || v > max) {
+        return null;
+    }
+    return v;
+}
+
+function valueOrDefault(value, defaultvalue) {
+    if (value === undefined || value === null || value === '') {
+        return defaultvalue;
+    }
+    return value;
+}
+
+//---------------------------------------------------------------------------
+
+// the config files in list order; the list position (starting at 1) is the
+// service index the web page uses
+function listConfigFiles() {
+    try {
+        return fs.readdirSync(configFolder).filter(file => getExtension(file) == '.json');
+    } catch (err) {
+        console.error('unable to read ' + configFolder + ': ' + err.message);
+        return [];
+    }
+}
+
+function findService(uid) {
+    if (!validServiceId(uid)) {
+        return null;
+    }
+    var files = listConfigFiles();
+    for (var i = 0; i < files.length; i++) {
+        var fileprefix = path.basename(files[i], '.json');
+        if ((String(i + 1) === String(uid)) || (fileprefix === String(uid))) {
+            return {
+                index: i + 1,
+                file: files[i],
+                fileprefix: fileprefix,
+                configfile: configFolder + '/' + files[i],
+                statusfile: statusFolder + '/' + files[i],
+                lockfile: statusFolder + '/' + fileprefix + '.lock'
+            };
+        }
     }
     return null;
 }
 
-var activeconfigurations = 0;
-
-fs.readdir(configFolder, (err, files) => {
-    files.forEach(file => {
-        console.log(getExtension(file));
-        if (getExtension(file) == '.json') {
-            activeconfigurations++;
-        }
-    });
+// start the express web server listening on 8080
+app.listen(listenPort, () => {
+    console.log('listening on ' + listenPort);
 });
 
-cpuIAverage = function(i) {
-    var cpu, cpus, idle, len, total, totalIdle, totalTick, type;
+var cpuIAverage = function(i) {
+    var cpu, cpus, idle, total, totalIdle, totalTick, type;
     totalIdle = 0;
     totalTick = 0;
     cpus = os.cpus();
     cpu = cpus[i];
+    if (!cpu) {
+        return { idle: 0, total: 0 };
+    }
     for (type in cpu.times) {
         totalTick += cpu.times[type];
     }
@@ -126,8 +278,7 @@ cpuIAverage = function(i) {
     };
 };
 
-cpuILoadInit = function() {
-    var index=arguments[0];
+var cpuILoadInit = function(index) {
     return function() {
         var start;
         start = cpuIAverage(index);
@@ -135,105 +286,154 @@ cpuILoadInit = function() {
             var dif, end;
             end = cpuIAverage(index);
             dif = {};
-            dif.cpu=index;
+            dif.cpu = index;
             dif.idle = end.idle - start.idle;
             dif.total = end.total - start.total;
-            dif.percent = 1 - dif.idle / dif.total;
-            dif.percent = Math.round(dif.percent*100*100)/100;
+            // a load relative to the previous sample, not to boot time
+            start = end;
+            if (dif.total > 0) {
+                dif.percent = 1 - dif.idle / dif.total;
+            } else {
+                dif.percent = 0;
+            }
+            dif.percent = Math.round(dif.percent * 100 * 100) / 100;
             return dif;
         };
     };
 };
 
-cpuILoad = (function() {
-    var info=[],cpus = os.cpus();
-    for (i = 0, len = cpus.length; i < len; i++) {
-        var a=cpuILoadInit(i)();
-        info.push( a );
+var cpuILoad = (function() {
+    var info = [], cpus = os.cpus();
+    for (var i = 0, len = cpus.length; i < len; i++) {
+        info.push(cpuILoadInit(i)());
     }
     return function() {
-        var res=[],cpus = os.cpus();
-        for (i = 0, len = cpus.length; i < len; i++) {
-            res.push( info[i]() );
+        var res = [];
+        for (var i = 0, len = info.length; i < len; i++) {
+            res.push(info[i]());
         }
         return res;
-    }
-
+    };
 })();
 
 app.get('/api/v1/thumbnail/:uid', (req, res) => {
-    console.log('thumbnail request: '+req.params.uid);
-
-    var thumbnailfile = '/var/www/html/'+req.params.uid;
-    if (fs.existsSync(thumbnailfile)) {
-        var thumbnaildata = fs.readFileSync(thumbnailfile);
-        res.statusCode = 200;
-        res.setHeader('Content-Type','image/jpeg');
-        res.end(thumbnaildata);
-    } else {
-        res.statusCode = 404;
-        res.end();
+    // only the thumbnails fillet writes (/var/www/html/thumbnail<identity>.jpg)
+    if (!/^thumbnail[0-9]{1,12}\.jpg$/.test(req.params.uid)) {
+        res.sendStatus(404);
+        return;
     }
+    var thumbnailfile = apacheFolder + '/' + req.params.uid;
+    fs.readFile(thumbnailfile, (err, thumbnaildata) => {
+        if (err) {
+            res.sendStatus(404);
+            return;
+        }
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(thumbnaildata);
+    });
 });
 
-app.get('/api/v1/system_information', (req, res) => {
-    var retdata;
+// nvidia-smi is slow (it is a process start each time) and every open browser asks
+// for the system information every second - share one answer for a short time
+var systemInfoCache = null;
+var systemInfoTime = 0;
+var systemInfoWaiting = null;
+const systemInfoMaxAgeMs = 1500;
 
-    var gpucount = 0;
-    var gpudriver;
-    var gpuname;
-    var gpudecodeload;
-    var gpuencodeload;
-    var gpucudaload;
-
-    smi(function (err, data) {
-        if (err) {
-            console.warn(err);
-        } else {
-            var retdata;
-            var gpudata = JSON.stringify(data, null, ' ');
-            var words = JSON.parse(gpudata);
-
-            obj = new Object();
-            obj.cpuinfo = cpuILoad();
-            obj.totalmem = os.totalmem();
-            obj.freemem = os.freemem();
-
-            //console.log(gpudata);
-            gpucount = words.nvidia_smi_log.attached_gpus;
-            gpudriver = words.nvidia_smi_log.driver_version;
-
-            //console.log(gpucount);
-            //console.log(gpudriver);
-            if (gpucount == 1) {
-                gpuname = words.nvidia_smi_log.gpu.product_name;
-                gpudecodeload = words.nvidia_smi_log.gpu.utilization.decoder_util;
-                gpuencodeload = words.nvidia_smi_log.gpu.utilization.encoder_util;
-                gpucudaload = words.nvidia_smi_log.gpu.utilization.gpu_util;
-            }
-            //console.log(gpudecodeload);
-            //console.log(gpuencodeload);
-            //console.log(gpucudaload);
-
-            obj.gpucount = gpucount;
-            obj.gpudriver = gpudriver;
-            obj.gpudecodeload = gpudecodeload;
-            obj.gpuencodeload = gpuencodeload;
-            obj.gpucudaload = gpucudaload;
-            retdata = JSON.stringify(obj);
-            //console.log(retdata);
-            res.send(retdata);
+function gpu_value(gpus, getter) {
+    var values = gpus.map(gpu => {
+        try {
+            return getter(gpu);
+        } catch (err) {
+            return undefined;
         }
+    }).filter(v => v !== undefined);
+    return values.join(', ');
+}
+
+function collect_system_information(callback) {
+    var answered = false;
+    var finish = function(err, data) {
+        if (answered) {
+            return;
+        }
+        answered = true;
+        clearTimeout(watchdog);
+
+        var obj = {};
+        obj.cpuinfo = cpuILoad();
+        obj.totalmem = os.totalmem();
+        obj.freemem = os.freemem();
+        obj.gpucount = 0;
+        obj.gpudriver = 'N/A';
+        obj.gpudecodeload = 'N/A';
+        obj.gpuencodeload = 'N/A';
+        obj.gpucudaload = 'N/A';
+
+        if (err) {
+            // no NVIDIA driver (software encoding) - still report the cpu information
+            console.warn('nvidia-smi: ' + (err.message || err));
+        } else {
+            try {
+                var log = data.nvidia_smi_log;
+                var gpus = log.gpu;
+                if (gpus && !Array.isArray(gpus)) {
+                    gpus = [gpus];
+                }
+                gpus = gpus || [];
+                obj.gpucount = parseInt(log.attached_gpus, 10) || gpus.length;
+                obj.gpudriver = log.driver_version;
+                if (gpus.length > 0) {
+                    obj.gpuname = gpu_value(gpus, g => g.product_name);
+                    obj.gpudecodeload = gpu_value(gpus, g => g.utilization.decoder_util);
+                    obj.gpuencodeload = gpu_value(gpus, g => g.utilization.encoder_util);
+                    obj.gpucudaload = gpu_value(gpus, g => g.utilization.gpu_util);
+                }
+            } catch (perr) {
+                console.warn('unexpected nvidia-smi output: ' + perr.message);
+            }
+        }
+        callback(JSON.stringify(obj));
+    };
+    // nvidia-smi can hang when a gpu has a problem - answer with the cpu information
+    var watchdog = setTimeout(() => finish(new Error('nvidia-smi did not answer')), 10000);
+    smi(finish);
+}
+
+app.get('/api/v1/system_information', (req, res) => {
+    var now = Date.now();
+    if (systemInfoCache && (now - systemInfoTime) < systemInfoMaxAgeMs) {
+        res.send(systemInfoCache);
+        return;
+    }
+    if (systemInfoWaiting) {
+        systemInfoWaiting.push(res);
+        return;
+    }
+    systemInfoWaiting = [res];
+    collect_system_information((retdata) => {
+        var waiting = systemInfoWaiting;
+        systemInfoCache = retdata;
+        systemInfoTime = Date.now();
+        systemInfoWaiting = null;
+        waiting.forEach(r => r.send(retdata));
     });
 });
 
 app.get('/api/v1/backup_services', (req, res) => {
-    var files = fs.readdirSync(configFolder);
+    var files = listConfigFiles();
     var archiver = require('archiver');
     var zip = archiver('zip');
 
     zip.on('error', function(err) {
-        res.status(500).send({error: err.message});
+        console.error('backup failed: ' + err.message);
+        if (!res.headersSent) {
+            res.status(500).send({error: err.message});
+        } else {
+            res.end();
+        }
     });
 
     zip.on('end', function() {
@@ -244,289 +444,157 @@ app.get('/api/v1/backup_services', (req, res) => {
     zip.pipe(res);
 
     files.forEach(file => {
-        console.log(getExtension(file));
-        if (getExtension(file) == '.json') {
-            var fullfile = configFolder+'/'+file;
-            console.log('zipping ', fullfile);
-            zip.file(fullfile);
-        }
+        var fullfile = configFolder + '/' + file;
+        console.log('zipping ', fullfile);
+        zip.file(fullfile, { name: file });
     });
     zip.finalize();
 });
 
 app.get('/api/v1/get_service_count', (req, res) => {
-    var services;
-
-    obj = new Object();
-    var retdata;
-
-    services = activeconfigurations;
-    obj.services = services;
-
-    retdata = JSON.stringify(obj);
-    res.send(retdata);
+    res.send(JSON.stringify({ services: listConfigFiles().length }));
 });
 
 app.get('/api/v1/get_scan_data', (req, res) => {
-    var source;
-    var sourcestreams = [];
-    var retdata;
     var address = req.query.address;
-    var intf = req.query.intf;
+    var empty = JSON.stringify({ sources: [] });
 
-    console.log('get_scan_data address: '+address);
+    if (address === undefined || address === null || address === '' || !validIpPort(address)) {
+        res.send(empty);
+        return;
+    }
 
-    if (address == '' || address == null) {
-        var configdata = [];
-
-        obj = new Object();
-        obj.sources = configdata;
-
-        retdata = JSON.stringify(obj);
-
-        console.log('sending back scan data: '+retdata);
-
-        res.send(retdata);
+    var parsedconfig = readJSONFile(scanFolder + '/' + address + '_simple.json');
+    if (parsedconfig && Array.isArray(parsedconfig.sources)) {
+        res.send(JSON.stringify(parsedconfig));
     } else {
-        var fullfile = scanFolder+'/'+address+'_simple.json';
-        if (fs.existsSync(fullfile)) {
-            var configdata = fs.readFileSync(fullfile, 'utf8');
-            var parsedconfig = JSON.parse(configdata);
-
-            obj = new Object();
-            obj.sources = parsedconfig;
-
-            retdata = JSON.stringify(parsedconfig);
-
-            console.log('sending back scan data: '+retdata);
-
-            res.send(retdata);
-        } else {
-            var configdata = [];
-
-            obj = new Object();
-            obj.sources = configdata;
-
-            retdata = JSON.stringify(obj);
-
-            console.log('sending back scan data: '+retdata);
-
-            res.send(retdata);
-        }
+        res.send(empty);
     }
 });
 
 app.get('/api/v1/get_repackage_page', (req, res) => {
     var html = '';
+    var i;
 
-    html += '<div class="row">';
-    html += '<div class="col-50">';
-    html += '<h2>Add A New Source For Stream Repackaging</h2>';
-    html += '<section class="configtable">';
-    html += '<table>';
-    html += '<thead>';
-    html += '<tr>';
-    html += '<th><div>Config Option</div></th>';
-    html += '<th><div>Config Information </div></th>';
-    html += '<th><div></div></th>';
-    html += '<th><div></div></th>';
-    html += '</tr>';
-    html += '</thead>';
-    html += '<tbody>';
-    html += '<tr>';
-    html += '<td>';
-    html += '<label>Channel Name</label>';
-    html += '</td>';
-    html += '<td>';
-    html += '<input type="text" id="repackage_sourcename" name="repackage_sourcename" placeholder="XYZ Sports Network"/>';
-    html += '</td>';
-    html += '</tr>';
-    html += '<tr>';
-    html += '<td>';
-    html += '<label>Video Sources</label>';
-    html += '</td>';
-    html += '<td>';
-    html += '<select id="repackage_videosources" onchange="update_videosources(this)">';
-    html += '<option value="1">1 Video Profile</option>';
-    html += '<option value="2">2 Video Profiles</option>';
-    html += '<option value="3">3 Video Profiles</option>';
-    html += '<option value="4">4 Video Profiles</option>';
-    html += '<option value="5">5 Video Profiles</option>';
-    html += '<option value="6">6 Video Profiles</option>';
-    html += '<option value="7">7 Video Profiles</option>';
-    html += '<option value="8">8 Video Profiles</option>';
+    html += '<div class="form-section">';
+    html += '<div class="form-section-title">Add A New Source For Stream Repackaging</div>';
+    html += '<div class="form-grid">';
+    html += '<div class="form-group">';
+    html += '<label class="form-label" for="repackage_sourcename">Channel Name</label>';
+    html += '<input class="form-input" type="text" id="repackage_sourcename" name="repackage_sourcename" placeholder="XYZ Sports Network"/>';
+    html += '</div>';
+    html += '<div class="form-group">';
+    html += '<label class="form-label" for="repackage_videosources">Video Sources</label>';
+    html += '<select class="form-select" id="repackage_videosources" onchange="update_videosources(this)">';
+    for (i = 1; i <= 8; i++) {
+        html += '<option value="' + i + '">' + i + (i == 1 ? ' Video Profile' : ' Video Profiles') + '</option>';
+    }
     html += '</select>';
-    html += '</td>';
-    html += '<td>';
-    html += '</td>';
-    html += '<td>';
-    html += '</td>';
-    html += '</tr>';
-    html += '<tr>';
-    html += '<td>';
-    html += '<label>Audio Sources</label>';
-    html += '</td>';
-    html += '<td>';
-    html += '<select id="repackage_audiosources">';
+    html += '</div>';
+    html += '<div class="form-group">';
+    html += '<label class="form-label" for="repackage_audiosources">Audio Sources</label>';
+    html += '<select class="form-select" id="repackage_audiosources">';
     html += '<option value="1">1 Audio Profile</option>';
     html += '<option value="2">2 Audio Profiles</option>';
     html += '</select>';
-    html += '</td>';
-    html += '<td>';
-    html += '</td>';
-    html += '<td>';
-    html += '</td>';
-    html += '</tr>';
-    html += '<tr>';
-    html += '<td>';
-    html += '<label>Network Interface</label>';
-    html += '</td>';
-    html += '<td>';
-    html += '<select id="repackage_inputinterface">';
-
-    var parsedJSON = JSON.parse(JSON.stringify(networkInterfaces));
-    for (var prop in parsedJSON) {
-        if (parsedJSON.hasOwnProperty(prop)) {
-            html += '<option value='+prop+'>'+prop+'</option>';
-        }
-    }
-
-    html += '</select>';
-    html += '</td>';
-    html += '</tr>';
-    html += '</tbody>';
-    html += '</table>';
-    html += '</section>';
     html += '</div>';
-    html += '</div>';
-
-    res.writeHead(200, {
-        'Content-Type': 'text/html',
-        'Content-Length': html.length,
-        'Expires': new Date().toUTCString()
+    html += '<div class="form-group">';
+    html += '<label class="form-label" for="repackage_inputinterface">Network Interface</label>';
+    html += '<select class="form-select" id="repackage_inputinterface">';
+    Object.keys(networkInterfaces).forEach(prop => {
+        html += '<option value="' + escapeHtml(prop) + '">' + escapeHtml(prop) + '</option>';
     });
-    res.end(html);
+    html += '</select>';
+    html += '</div>';
+    html += '</div>';
+    html += '</div>';
+
+    res.set('Expires', new Date().toUTCString());
+    res.type('html');
+    res.send(html);
 });
+
+function service_card(configindex, words, fileprefix) {
+    var transcode = (words.filletmode == 'transcode');
+    var html = '';
+
+    html += '<div class="service-card">';
+    html += '<div class="service-header">';
+    html += '<div class="service-info">';
+    html += '<span class="section-badge">#' + configindex + '</span>';
+    html += '<span class="service-type-badge' + (transcode ? '' : ' repackage') + '">' + (transcode ? 'Transcode' : 'Repackage') + '</span>';
+    html += '<span class="service-name">' + escapeHtml(words.sourcename) + '</span>';
+    html += '</div>';
+    html += '<div class="service-state" id="active' + configindex + '"></div>';
+    html += '</div>';
+
+    html += '<div class="service-body">';
+    html += '<div class="service-content">';
+    html += '<div class="thumbnail-container">';
+    if (transcode) {
+        html += '<div class="thumbnail-placeholder"><div class="thumbnail-placeholder-icon">&#9654;</div>Waiting For Thumbnail</div>';
+        html += '<img class="thumbnail-img" src="/api/v1/thumbnail/thumbnail' + fileprefix + '.jpg?=' + new Date().getTime() + '" id="thumbnail' + fileprefix + '" alt="" onload="this.style.visibility=\'visible\'" onerror="this.style.visibility=\'hidden\'"/>';
+    } else {
+        html += '<div class="thumbnail-placeholder"><div class="thumbnail-placeholder-icon">&#9636;</div>No Thumbnail Available<br>In Repackage Mode</div>';
+    }
+    html += '</div>';
+
+    html += '<div class="service-details-panel">';
+    html += '<div class="service-details">';
+    html += '<div class="detail-item"><span class="detail-label">Uptime</span><div class="detail-value" id="uptime' + configindex + '"></div></div>';
+    html += '<div class="detail-item"><span class="detail-label">Source</span><div class="detail-value" id="input' + configindex + '"></div></div>';
+    html += '<div class="detail-item"><span class="detail-label">Output</span><div class="detail-value"><div id="output' + configindex + '"></div><div id="event' + configindex + '"></div></div></div>';
+    html += '<div class="detail-item"><span class="detail-label">Status</span><div class="detail-value" id="statusinfo' + configindex + '"></div></div>';
+    html += '</div>';
+
+    // the click handler in client.js uses the id of the clicked element, so the
+    // buttons must hold plain text only
+    html += '<div class="service-actions">';
+    html += '<button class="btn btn-primary" id="start_service' + configindex + '">Start</button>';
+    html += '<button class="btn btn-danger" id="stop_service' + configindex + '">Stop</button>';
+    html += '<button hidden class="btn btn-warning" id="reset_button' + configindex + '">Reset</button>';
+    html += '<button class="btn btn-secondary" id="log' + configindex + '" type="button">Event Log</button>';
+    html += '<button class="btn btn-ghost" id="remove' + configindex + '" type="button">Remove Service</button>';
+    html += '</div>';
+    html += '</div>';
+
+    html += '</div>';
+    html += '</div>';
+    html += '</div>';
+    return html;
+}
 
 app.get('/api/v1/get_control_page', (req, res) => {
     var html = '';
-    var i;
-    var files = fs.readdirSync(configFolder);
-    var listedfiles = 0;
+    var files = listConfigFiles();
 
-    html += '<table>';
-    html += '<thead>';
-    html += '<tr class="header">';
-    html += '<th>#<div>#</div></th>';
-    html += '<th>Name<div>Name</div></th>';
-    html += '<th>Control<div>Control</div></th>';
-    html += '<th>State<div>State</div></th>';
-    html += '<th>Uptime<div>Uptime</div></th>';
-    html += '<th>Source<div>Source</div></th>';
-    html += '<th>Output<div>Output</div></th>';
-    html += '<th>Info<div>Info</div></th>';
-    html += '<th>Input Thumbnail<div>Input Thumbnail</div></th>';
-    html += '<th>Status<div>Status</div></th>';
-    html += '</tr>';
-    html += '</thead>';
-    html += '<tbody>';
+    html += '<div class="section-header">';
+    html += '<div class="section-title">Services <span class="section-badge">' + files.length + '</span></div>';
+    html += '</div>';
 
-    files.forEach(file => {
-        console.log(getExtension(file));
-        if (getExtension(file) == '.json') {
-            var configindex = listedfiles + 1;
-            var fullfile = configFolder+'/'+file;
-            var configdata = fs.readFileSync(fullfile, 'utf8');
-            var words = JSON.parse(configdata);
-            var fileprefix = path.basename(fullfile, '.json');
+    if (files.length == 0) {
+        html += '<div class="empty-state">';
+        html += '<div class="empty-state-icon">+</div>';
+        html += '<div class="empty-state-title">No Services Configured</div>';
+        html += '<div>Use New Transcode Service or New Repackage Service to add one.</div>';
+        html += '</div>';
+    }
 
-            listedfiles++;
-            //console.log(listedfiles);
-
-            if (words.filletmode == "transcode") {
-                html += '<tr>';
-                html += '<td>' + configindex + '</td>';
-                html += '<td>' + words.sourcename + '</td>';
-                html += '<td>';
-                html += '<button style="width:95%" id=\'start_service'+configindex+'\'>Start </button><br>';
-                html += '<button style="width:95%" id=\'stop_service'+configindex+'\'>Stop </button><br>';
-                html += '<button hidden style="width:95%" id=\'reset_button'+configindex+'\'>Reset</button>';
-                html += '</td>';
-                html += '<td><div id=\'active'+configindex+'\'>';
-                html += '</div></td>';
-                html += '<td><div id=\'uptime'+configindex+'\'>';
-                html += '</div></td>';
-                html += '<td><div id=\'input'+configindex+'\'>';
-                html += '</div></td>';
-                html += '<td>';
-                html += '<table>';
-                html += '<tr>';
-                html += '<td><div id=\'output'+configindex+'\'></div></td>';
-                html += '</tr>';
-                html += '<tr>';
-                html += '<td><div id=\'event'+configindex+'\'></div></td>';
-                html += '</tr>';
-                html += '</table>';
-                html += '</td>';
-                html += '<td>';
-                html += '<button style="width:95%" id=\'log'+configindex+'\' type=\'log\'>Event<br>Log</button><br>';
-                //html += '<button style="width:95%" id=\'status'+configindex+'\' type=\'button\'>Detailed<br>Status</button><br>';
-                html += '<button style="width:95%" id=\'remove'+configindex+'\' type=\'remove\'>Remove<br>Service</button>';
-                html += '</td>';
-                html += '<td>';
-                html += '<img src=\'http://'+req.hostname+':8080/api/v1/thumbnail/thumbnail'+fileprefix+'.jpg?='+ new Date().getTime() +'\' id=\'thumbnail'+fileprefix+'\'/>';
-                html += '</td>'
-                html += '<td><div id=\'statusinfo'+configindex+'\'></div></td>';
-                html += '</tr>';
-            } else {
-                html += '<tr>';
-                html += '<td>' + configindex + '</td>';
-                html += '<td>' + words.sourcename + '</td>';
-                html += '<td>';
-                html += '<button style="width:95%" id=\'start_service'+configindex+'\'>Start </button><br>';
-                html += '<button style="width:95%" id=\'stop_service'+configindex+'\'>Stop </button><br>';
-                html += '<button hidden style="width:95%" id=\'reset_button'+configindex+'\'>Reset</button>';
-                html += '</td>';
-                html += '<td><div id=\'active'+configindex+'\'>';
-                html += '</div></td>';
-                html += '<td><div id=\'uptime'+configindex+'\'>';
-                html += '</div></td>';
-                html += '<td><div id=\'input'+configindex+'\'>';
-                html += '</div></td>';
-                html += '<td>';
-                html += '<table>';
-                html += '<tr>';
-                html += '<td><div id=\'output'+configindex+'\'></div></td>';
-                html += '</tr>';
-                html += '<tr>';
-                html += '<td><div id=\'event'+configindex+'\'></div></td>';
-                html += '</tr>';
-                html += '</table>';
-                html += '</td>';
-                html += '<td>';
-                html += '<button style="width:95%" id=\'log'+configindex+'\' type=\'log\'>Event<br>Log</button><br>';
-                //html += '<button style="width:95%" id=\'status'+configindex+'\' type=\'button\'>Detailed<br>Status</button><br>';
-                html += '<button style="width:95%" id=\'remove'+configindex+'\' type=\'remove\'>Remove<br>Service</button>';
-                html += '</td>';
-                html += '<td>';
-                html += '<label>No Thumbnail<br>Available<br>In Repackage Mode</label>';
-                //html += '<img src=\'http://'+req.hostname+'/thumbnail'+fileprefix+'.jpg?='+ new Date().getTime() +'\' id=\'thumbnail'+fileprefix+'\'/>';
-                html += '</td>'
-                html += '<td><div id=\'statusinfo'+configindex+'\'></div></td>';
-                html += '</tr>';
-            }
+    html += '<div class="services-grid">';
+    files.forEach((file, i) => {
+        var configindex = i + 1;
+        var fileprefix = path.basename(file, '.json');
+        var words = readJSONFile(configFolder + '/' + file);
+        if (!words) {
+            words = { sourcename: file + ' (unreadable configuration)', filletmode: 'repackage' };
         }
-    })
-
-    html += '</tbody>';
-    html += '</table>';
-
-    res.writeHead(200, {
-        'Content-Type': 'text/html',
-        'Content-Length': html.length,
-        'Expires': new Date().toUTCString()
+        html += service_card(configindex, words, fileprefix);
     });
-    res.end(html);
+    html += '</div>';
+
+    res.set('Expires', new Date().toUTCString());
+    res.type('html');
+    res.send(html);
 });
 
 app.get('/api/v1/get_interfaces', (req, res) => {
@@ -534,142 +602,121 @@ app.get('/api/v1/get_interfaces', (req, res) => {
 });
 
 app.post('/api/v1/restore_services', (req, res) => {
-    //
+    res.sendStatus(501);
 });
 
 app.get('/api/v1/get_last_error/:uid', (req, res) => {
-    //responds with last error
+    res.sendStatus(501);
 });
 
 app.get('/api/v1/get_last_success/:uid', (req, res) => {
-    //response with last successful transaction
+    res.sendStatus(501);
 });
 
 app.get('/api/v1/get_event_log/:uid', (req, res) => {
-    //console.log('received event log request: ', req.params.uid);
-
-    var newestlog = logfilename;
-    console.log('newest log filename: ', newestlog);
-
-    readLastLines.read(newestlog, 10)
+    readLastLines.read(logfilename, 10)
         .then((lines) => {
-            console.log(lines)
-            var retdata;
-            var current_status = 'success';
-            obj = new Object();
-            //obj = lines;
-            //retdata = obj;
-            obj.status = lines;//current_status;
-            //retdata = JSON.stringify(obj);
-            console.log(obj);
             res.send(lines);
+        })
+        .catch((err) => {
+            console.error('unable to read ' + logfilename + ': ' + err.message);
+            res.send('');
         });
 });
 
 app.post('/api/v1/remove_service/:uid', (req, res) => {
     console.log('received remove source request: ', req.params.uid);
 
-    var files = fs.readdirSync(configFolder);
-    var responding = 0;
-    var listedfiles = 0;
+    var service = findService(req.params.uid);
+    if (!service) {
+        sendStatus(res, 'invalid');
+        return;
+    }
 
-    files.forEach(file => {
-        console.log(getExtension(file));
-        if (getExtension(file) == '.json') {
-            var configindex = listedfiles + 1;
-            var fullfile = configFolder+'/'+file;
-            var fileprefix = path.basename(fullfile, '.json');
-            if ((configindex == req.params.uid) || (fileprefix == req.params.uid)) {
-                var removeConfig = fullfile;
-                var removeStatus = statusFolder+'/' + file;
-
-                activeconfigurations--;
-                try {
-                    fs.unlinkSync(removeStatus)
-                } catch(err) {
-                    console.error(err)
-                }
-
-                responding = 1;
-                try {
-                    fs.unlinkSync(removeConfig)
-                    var retdata;
-                    var current_status = 'success';
-                    obj = new Object();
-                    obj.status = current_status;
-                    retdata = JSON.stringify(obj);
-                    console.log(retdata);
-                    res.send(retdata);
-                } catch(err) {
-                    console.error(err)
-                    var retdata;
-                    var current_status = 'failed';
-                    obj = new Object();
-                    obj.status = current_status;
-                    retdata = JSON.stringify(obj);
-                    console.log(retdata);
-                    res.send(retdata);
-                }
-            }
-            listedfiles++;
+    // a running service would otherwise keep running (and be restarted by docker
+    // at every boot) with nothing left in the web page to stop it
+    runCommand('sudo', ['docker', 'rm', '-f', 'livestream' + service.fileprefix], commandTimeoutMs, (err) => {
+        if (err) {
+            console.log('no container to remove for ' + service.fileprefix);
+        }
+        safeUnlink(service.statusfile);
+        safeUnlink(service.lockfile);
+        try {
+            fs.unlinkSync(service.configfile);
+            sendStatus(res, 'success');
+        } catch (uerr) {
+            console.error(uerr);
+            sendStatus(res, 'failed');
         }
     });
-
-    if (!responding) {
-        var retdata;
-        var current_status = 'invalid';
-        obj = new Object();
-        obj.status = current_status;
-        retdata = JSON.stringify(obj);
-        console.log(retdata);
-        res.send(retdata);
-    }
 });
 
 app.post('/api/v1/new_service', (req, res) => {
     console.log('received new source request');
-    console.log('body is ',req.body);
 
-    //this could cause a collision if multiple services are created at the exact same time
-    //so we should look at adding another modifier
-    //if the file already exists, we should wait and try again
-    var servicenum = seconds_since_epoch();
-    var nextconfig = configFolder+'/'+servicenum+'.json';
-
-    fs.writeFile(nextconfig, JSON.stringify(req.body), (err) => {
-        if (err) {
-            console.error(err);
-            return;
-        };
-        console.log('File has been created: ', nextconfig);
-
-        activeconfigurations++;
-
-        console.log('updated active configurations: ', activeconfigurations);
+    var words = req.body;
+    if (!words || typeof words !== 'object' || Array.isArray(words) ||
+        (words.filletmode !== 'transcode' && words.filletmode !== 'repackage') ||
+        typeof words.sourcename !== 'string' || words.sourcename.length == 0 || words.sourcename.length > 256) {
+        res.status(400);
+        sendStatus(res, 'invalid');
+        return;
+    }
+    // the page shows the configuration values as html - no markup and no nested objects
+    var badvalue = Object.keys(words).find(key => {
+        var value = words[key];
+        if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+            return false;
+        }
+        return (typeof value !== 'string' || /[<>]/.test(value) || value.length > 1024);
     });
+    if (badvalue !== undefined) {
+        console.log('new service rejected, invalid value for ' + badvalue);
+        res.status(400);
+        sendStatus(res, 'invalid');
+        return;
+    }
 
-    var retdata;
+    // the service number is the creation time - two services created in the same
+    // second get consecutive numbers ('wx' fails if the file exists)
+    var servicenum = seconds_since_epoch();
+    var data = JSON.stringify(words);
+    var attempts = 0;
 
-    obj = new Object();
-
-    obj.servicenum = servicenum;
-    retdata = JSON.stringify(obj);
-    console.log(retdata);
-    res.send(retdata);
+    var tryWrite = function() {
+        var nextconfig = configFolder + '/' + servicenum + '.json';
+        fs.writeFile(nextconfig, data, { flag: 'wx' }, (err) => {
+            if (err) {
+                if (err.code === 'EEXIST' && attempts < 100) {
+                    attempts++;
+                    servicenum++;
+                    tryWrite();
+                    return;
+                }
+                console.error(err);
+                res.status(500);
+                sendStatus(res, 'failed');
+                return;
+            }
+            console.log('File has been created: ', nextconfig);
+            res.send(JSON.stringify({ servicenum: servicenum }));
+        });
+    };
+    tryWrite();
 });
 
 app.post('/api/v1/status_update/:uid', (req, res) => {
-    console.log('received status update from: ', req.params.uid);
-    //console.log('body is ',req.body);
+    if (!validServiceId(req.params.uid) || !req.body || typeof req.body !== 'object') {
+        res.sendStatus(400);
+        return;
+    }
 
-    var nextstatus = statusFolder+'/'+req.params.uid+'.json';
+    var nextstatus = statusFolder + '/' + req.params.uid + '.json';
 
-    fs.writeFile(nextstatus, JSON.stringify(req.body), (err) => {
+    writeFileAtomic(nextstatus, JSON.stringify(req.body), (err) => {
         if (err) {
             console.error(err);
-            return;
-        };
-        console.log('File has been created: ', nextstatus);
+        }
     });
 
     res.send(req.body);
@@ -677,7 +724,6 @@ app.post('/api/v1/status_update/:uid', (req, res) => {
 
 app.post('/api/v1/signal/:uid', (req, res) => {
     console.log('receive event signal from: ', req.params.uid);
-    console.log('body is ', req.body);
     logger.info(req.body);
     res.send(req.body);
 });
@@ -685,423 +731,269 @@ app.post('/api/v1/signal/:uid', (req, res) => {
 app.post('/api/v1/stop_service/:uid', (req, res) => {
     console.log('stop button pressed: ', req.params.uid);
 
-    var files = fs.readdirSync(configFolder);
-    var listedfiles = 0;
-    var responding = 0;
+    var service = findService(req.params.uid);
+    if (!service) {
+        sendStatus(res, 'invalid');
+        return;
+    }
 
-    files.forEach(file => {
-        console.log(getExtension(file));
-        if (getExtension(file) == '.json') {
-            var fullfile = configFolder+'/'+file;
-            var fileprefix = path.basename(fullfile, '.json');
-            var configindex = listedfiles + 1;
-            if ((configindex == req.params.uid) || (fileprefix == req.params.uid)) {
-                var statusfile = statusFolder+'/'+file;
-                var configdata = fs.readFileSync(fullfile, 'utf8');
-                var words = JSON.parse(configdata);
-                console.log('this service maps to current file: ', fullfile);
-                console.log('the file prefix is: ', fileprefix);
+    fs.closeSync(fs.openSync(service.lockfile, 'w'));
+    safeUnlink(service.statusfile);
 
-                var touchfile = statusFolder+'/'+fileprefix+'.lock';
-                fs.closeSync(fs.openSync(touchfile, 'w'));
-
-                var stop_cmd = 'sudo docker rm -f livestream'+fileprefix;
-                if (fs.existsSync(statusfile)) {
-                    fs.unlinkSync(statusfile)
-                }
-
-                console.log('stop command: ', stop_cmd);
-                responding = 1;
-                exec(stop_cmd, (err, stdout, stderr) => {
-                    if (err) {
-                        console.log('Unable to stop Docker container');
-                        var retdata;
-                        var current_status = 'failed';
-                        obj = new Object();
-                        obj.status = current_status;
-                        retdata = JSON.stringify(obj);
-                        console.log(retdata);
-                        res.send(retdata);
-                    } else {
-                        var failed_sent = 0;
-                        try {
-                            console.log('removing status file: ', statusfile);
-                            fs.unlinkSync(statusfile);
-                        } catch (errremove) {
-                            console.error(errremove);
-                            fs.unlinkSync(touchfile); // remove this?
-                            failed_sent = 1;
-                            var retdata;
-                            var current_status = 'failed';
-                            obj = new Object();
-                            obj.status = current_status;
-                            retdata = JSON.stringify(obj);
-                            console.log(retdata);
-                            res.send(retdata);
-                        }
-                        if (!failed_sent) {
-                            console.log('Stopped and Removed Docker container');
-                            fs.unlinkSync(touchfile);
-                            var retdata;
-                            var current_status = 'success';
-                            obj = new Object();
-                            obj.status = current_status;
-                            retdata = JSON.stringify(obj);
-                            console.log(retdata);
-                            res.send(retdata);
-                        }
-                    }
-                });
-            }
-            listedfiles++;
+    runCommand('sudo', ['docker', 'rm', '-f', 'livestream' + service.fileprefix], commandTimeoutMs, (err) => {
+        // a status update that was already on its way may have written the file again
+        safeUnlink(service.statusfile);
+        safeUnlink(service.lockfile);
+        if (err) {
+            report_error('Unable to stop service ' + service.fileprefix + ': ' + err.message);
+            sendStatus(res, 'failed');
+        } else {
+            console.log('Stopped and Removed Docker container');
+            sendStatus(res, 'success');
         }
     });
-
-    if (!responding) {
-        var retdata;
-        var current_status = 'invalid';
-        obj = new Object();
-        obj.status = current_status;
-        retdata = JSON.stringify(obj);
-        console.log(retdata);
-        res.send(retdata);
-    }
 });
 
-function os_func() {
-    this.execCommand = function(cmd) {
-        return new Promise((resolve, reject) => {
-            exec(cmd, (err, stdout, stderr) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                resolve(stdout)
-            });
-        })
+function manifest_settings(words) {
+    var settings = {
+        manifestdirectory: valueOrDefault(words.manifestdirectory, apacheFolder + '/hls'),
+        hlsmanifest: valueOrDefault(words.hlsmanifest, 'master.m3u8'),
+        fmp4manifest: valueOrDefault(words.fmp4manifest, 'masterfmp4.m3u8'),
+        dashmanifest: valueOrDefault(words.dashmanifest, 'master.mpd')
+    };
+    if (!validDirectory(settings.manifestdirectory)) {
+        return { error: 'invalid manifest directory' };
     }
+    if (!validManifestName(settings.hlsmanifest) || !validManifestName(settings.fmp4manifest) || !validManifestName(settings.dashmanifest)) {
+        return { error: 'invalid manifest file name' };
+    }
+    return settings;
+}
+
+function docker_run_args(fileprefix, manifestdirectory, gpu) {
+    var args = ['docker', 'run', '-itd', '--net=host', '--name', 'livestream' + fileprefix,
+                '--restart=unless-stopped', '--log-opt', 'max-size=25m',
+                '-v', '/var/tmp:/var/tmp',
+                '-v', configFolder + ':' + configFolder,
+                '-v', statusFolder + ':' + statusFolder];
+    if (gpu) {
+        args.push('-e', 'NVIDIA_DRIVER_CAPABILITIES=all', '-e', 'NVIDIA_VISIBLE_DEVICES=all', '--gpus', 'all');
+    }
+    args.push('-v', manifestdirectory + ':' + manifestdirectory,
+              '-v', apacheFolder + ':' + apacheFolder);
+    return args;
+}
+
+// returns { args: [...] } or { error: 'reason' }
+function repackage_command(words, fileprefix) {
+    var videosources = intInRange(words.videosources, 1, 8);
+    var audiosources = intInRange(words.audiosources, 1, 2);
+    var i;
+
+    if (videosources === null || audiosources === null) {
+        return { error: 'invalid number of sources' };
+    }
+    var vip = [];
+    for (i = 1; i <= videosources; i++) {
+        if (!validIpPort(words['source_video' + i])) {
+            return { error: 'invalid video source ' + i };
+        }
+        vip.push(words['source_video' + i]);
+    }
+    var aip = [];
+    for (i = 1; i <= audiosources; i++) {
+        if (!validIpPort(words['source_audio' + i])) {
+            return { error: 'invalid audio source ' + i };
+        }
+        aip.push(words['source_audio' + i]);
+    }
+    if (!validInterface(words.inputinterface)) {
+        return { error: 'invalid network interface' };
+    }
+    var manifest = manifest_settings(words);
+    if (manifest.error) {
+        return manifest;
+    }
+
+    var args = docker_run_args(fileprefix, manifest.manifestdirectory, false);
+    args.push('dockerfillet_repackage', '/usr/bin/fillet_repackage',
+              '--vsources', String(videosources), '--asources', String(audiosources),
+              '--vip', vip.join(','), '--aip', aip.join(','),
+              '--interface', words.inputinterface,
+              '--manifest', manifest.manifestdirectory,
+              '--identity', fileprefix);
+
+    var windowsize = intInRange(words.windowsize, 1, 1000);
+    var segmentsize = intInRange(words.segmentsize, 1, 60);
+    if (windowsize !== null) {
+        args.push('--window', String(windowsize));
+    }
+    if (segmentsize !== null) {
+        args.push('--segment', String(segmentsize));
+    }
+    if (words.enablehls === 'on') {
+        args.push('--hls');
+    }
+    if (words.enabledash === 'on') {
+        args.push('--dash');
+    }
+    if (words.enablehls !== 'on' && words.enabledash !== 'on') {
+        return { error: 'neither HLS nor DASH output is enabled' };
+    }
+    args.push('--manifest-hls', manifest.hlsmanifest,
+              '--manifest-fmp4', manifest.fmp4manifest,
+              '--manifest-dash', manifest.dashmanifest);
+    return { args: args };
+}
+
+function transcode_command(words, fileprefix) {
+    var resolutions = [];
+    var bitrates = [];
+    var i;
+
+    // outputs are used in order and the list ends at the first one without a bitrate
+    for (i = 1; i <= 4; i++) {
+        var bitrate = intInRange(words['video_bitrate' + i], 1, 100000);
+        if (!bitrate) {
+            break;
+        }
+        if (!validResolution(words['outputresolution' + i])) {
+            return { error: 'invalid resolution for output ' + i };
+        }
+        resolutions.push(words['outputresolution' + i]);
+        bitrates.push(String(bitrate));
+    }
+    if (bitrates.length == 0) {
+        return { error: 'no video outputs are configured' };
+    }
+
+    var codec = words.videocodec;
+    if (codec !== 'h264' && codec !== 'hevc') {
+        return { error: 'invalid video codec' };
+    }
+    // fillet exits at once without an output (docker would restart it forever)
+    if (words.enablehls !== 'on' && words.enabledash !== 'on') {
+        return { error: 'neither HLS nor DASH output is enabled' };
+    }
+    var windowsize = intInRange(words.windowsize, 1, 1000);
+    var segmentsize = intInRange(words.segmentsize, 1, 60);
+    if (windowsize === null || segmentsize === null) {
+        return { error: 'invalid window or segment size' };
+    }
+    var quality = intInRange(valueOrDefault(words.videoquality, 0), 0, 3);
+    var audiobitrate = intInRange(valueOrDefault(words.audiobitrate, 128), 16, 512);
+    if (quality === null || audiobitrate === null) {
+        return { error: 'invalid video quality or audio bitrate' };
+    }
+    if (!validIpPort(words.ipaddr_primary)) {
+        return { error: 'invalid source address' };
+    }
+    if (!validInterface(words.inputinterface1)) {
+        return { error: 'invalid network interface' };
+    }
+    var manifest = manifest_settings(words);
+    if (manifest.error) {
+        return manifest;
+    }
+
+    var astreams = intInRange(words.audiosources, 1, 2);
+    if (astreams === null) {
+        astreams = 1;
+    }
+    // older versions of the web page saved the gpu as "gpuselet"; "Default" is -1,
+    // which fillet does not accept, so it means the first gpu
+    var gpuselect = intInRange(valueOrDefault(words.gpuselect, words.gpuselet), -1, 63);
+    if (gpuselect === null || gpuselect < 0) {
+        gpuselect = 0;
+    }
+    var selectedstream1 = intInRange(words.selectedstream1, 0, 65535);
+    if (selectedstream1 === null) {
+        selectedstream1 = 0;
+    }
+
+    // enablestereo on by default for now
+    // aspect not currently set
+    var args = docker_run_args(fileprefix, manifest.manifestdirectory, true);
+    args.push('dockerfillet_transcode', '/usr/bin/fillet_transcode',
+              '--sources', '1',
+              '--window', String(windowsize),
+              '--segment', String(segmentsize),
+              '--transcode',
+              '--gpu', String(gpuselect),
+              '--outputs', String(bitrates.length),
+              '--vcodec', codec,
+              '--resolutions', resolutions.join(','),
+              '--vrate', bitrates.join(','),
+              '--acodec', 'aac',
+              '--arate', String(audiobitrate),
+              '--aspect', '16:9');
+    if (words.enablehls === 'on' && words.enablescte35 === 'on') {
+        args.push('--scte35');
+    }
+    args.push('--quality', String(quality),
+              '--stereo',
+              '--ip', words.ipaddr_primary,
+              '--interface', words.inputinterface1,
+              '--manifest', manifest.manifestdirectory,
+              '--select', String(selectedstream1),
+              '--identity', fileprefix);
+    if (words.enablehls === 'on') {
+        args.push('--hls');
+    }
+    if (words.enabledash === 'on') {
+        args.push('--dash');
+    }
+    args.push('--astreams', String(astreams),
+              '--manifest-hls', manifest.hlsmanifest,
+              '--manifest-fmp4', manifest.fmp4manifest,
+              '--manifest-dash', manifest.dashmanifest);
+    return { args: args };
 }
 
 app.post('/api/v1/start_service/:uid', (req, res) => {
-    const click = {clickTime: new Date()};
-    console.log(click);
+    console.log({clickTime: new Date()});
     console.log('start button pressed: ', req.params.uid);
 
-    var files = fs.readdirSync(configFolder);
-    var listedfiles = 0;
-    var valid_service = 0;
-    var responding = 0;
+    var service = findService(req.params.uid);
+    if (!service) {
+        sendStatus(res, 'invalid');
+        return;
+    }
 
-    files.forEach(file => {
-        console.log(getExtension(file));
-        if (getExtension(file) == '.json') {
-            var fullfile = configFolder+'/'+file;
-            var fileprefix = path.basename(fullfile, '.json');
-            var configindex = listedfiles + 1;
-            if ((configindex == req.params.uid) || (fileprefix == req.params.uid)) {
-                var configdata = fs.readFileSync(fullfile, 'utf8');
-                var words = JSON.parse(configdata);
-                console.log('this service maps to current file: ', fullfile);
-                console.log('the file prefix is: ', fileprefix);
+    var words = readJSONFile(service.configfile);
+    if (!words) {
+        report_error('Unable to start service ' + service.fileprefix + ': the configuration can not be read');
+        sendStatus(res, 'invalid');
+        return;
+    }
+    console.log('this service maps to current file: ', service.configfile);
 
-                valid_service = 1;
+    var command;
+    if (words.filletmode === 'repackage') {
+        command = repackage_command(words, service.fileprefix);
+    } else if (words.filletmode === 'transcode') {
+        command = transcode_command(words, service.fileprefix);
+    } else {
+        // srtcaller, srtlistener and srtrendezvous are not implemented
+        command = { error: 'unsupported mode ' + String(words.filletmode) };
+    }
+    if (command.error) {
+        report_error('Unable to start service ' + service.fileprefix + ' (' + words.sourcename + '): ' + command.error);
+        sendStatus(res, 'invalid');
+        return;
+    }
 
-                var touchfile = statusFolder+'/'+fileprefix+'.lock';
-                fs.closeSync(fs.openSync(touchfile, 'w'));
-
-                var operationmode = words.filletmode;
-
-                if (operationmode === 'srtcaller') {
-                    //to be completed
-                }
-
-                if (operationmode === 'srtlistener') {
-                    //to be completed
-                }
-
-                if (operationmode === 'srtrendezvous') {
-                    //to be completed
-                }
-
-                if (operationmode === 'repackage') {
-                    var videosources = words.videosources;
-                    var audiosources = words.audiosources;
-                    var output_dash_enable = '';
-                    if (words.enabledash === 'on') {
-                        output_dash_enable = '--dash';
-                    }
-                    var output_hls_enable = '';
-                    var output_scte35_enable = '';
-                    if (words.enablehls === 'on') {
-                        output_hls_enable = '--hls';
-                    }
-
-                    var manifest_string = '';
-                    var manifestdirectory;
-                    if (words.manifestdirectory === null || words.manifestdirectory === '' || !words.manifestdirectory) {
-                        manifestdirectory = apacheFolder+'/hls';
-                    } else {
-                        manifestdirectory = words.manifestdirectory;
-                    }
-                    var hlsmanifest;
-                    if (words.hlsmanifest === null || words.hlsmanifest === '' || !words.hlsmanifest) {
-                        hlsmanifest = 'master.m3u8';
-                    } else {
-                        hlsmanifest = words.hlsmanifest;
-                    }
-                    var fmp4manifest;
-                    if (words.fmp4manifest === null || words.fmp4manifest === '' || !words.fmp4manifest) {
-                        fmp4manifest = 'masterfmp4.m3u8';
-                    } else {
-                        fmp4manifest = words.fmp4manifest;
-                    }
-                    var dashmanifest;
-                    if (words.dashmanifest === null || words.dashmanifest === '' || !words.dashmanifest) {
-                        dashmanifest = 'master.mpd';
-                    } else {
-                        dashmanifest = words.dashmanifest;
-                    }
-
-                    var start_cmd = 'sudo docker run -itd --net=host --name livestream'+fileprefix+' --restart=unless-stopped --log-opt max-size=25m -v /var/tmp:/var/tmp -v '+configFolder+':'+configFolder+' -v '+statusFolder+':'+statusFolder+' -v '+manifestdirectory+':'+manifestdirectory+' -v '+apacheFolder+':'+apacheFolder+' dockerfillet_repackage /usr/bin/fillet_repackage --vsources '+videosources+' --asources '+audiosources+' ';
-
-                    start_cmd += '--vip';
-                    if (videosources >= 1) {
-                        start_cmd += ' '+words.source_video1;
-                    }
-                    if (videosources >= 2) {
-                        start_cmd += ','+words.source_video2;
-                    }
-                    if (videosources >= 3) {
-                        start_cmd += ','+words.source_video3;
-                    }
-                    if (videosources >= 4) {
-                        start_cmd += ','+words.source_video4;
-                    }
-                    if (videosources >= 5) {
-                        start_cmd += ','+words.source_video5;
-                    }
-                    if (videosources >= 6) {
-                        start_cmd += ','+words.source_video6;
-                    }
-                    if (videosources >= 7) {
-                        start_cmd += ','+words.source_video7;
-                    }
-                    if (videosources >= 8) {
-                        start_cmd += ','+words.source_video8;
-                    }
-                    start_cmd += ' ';
-                    start_cmd += '--aip';
-                    if (audiosources >= 1) {
-                        start_cmd += ' '+words.source_audio1;
-                    }
-                    if (audiosources >= 2) {
-                        start_cmd += ','+words.source_audio2;
-                    }
-                    start_cmd += ' ';
-                    start_cmd += '--interface '+words.inputinterface;
-                    start_cmd += ' ';
-                    start_cmd += '--manifest '+manifestdirectory;
-                    start_cmd += ' ';
-                    start_cmd += '--identity '+fileprefix;
-                    start_cmd += ' ';
-
-                    start_cmd += output_hls_enable;
-                    // dash?
-                    start_cmd += ' ';
-
-                    manifest_string += '--manifest-hls '+hlsmanifest+' ';
-                    manifest_string += '--manifest-fmp4 '+fmp4manifest+' ';
-                    manifest_string += '--manifest-dash '+dashmanifest;
-
-                    start_cmd += manifest_string;
-
-// --sources 1 --window '+words.windowsize+' --segment '+words.segmentsize+' --transcode --gpu '+gpuselect+' --outputs '+output_count+' --vcodec '+codec+' --resolutions '+resolution_string+' --vrate '+bitrate_string+' --acodec aac --arate '+words.audiobitrate+' --aspect 16:9 '+output_scte35_enable+' --quality '+words.videoquality+' --stereo --ip '+words.ipaddr_primary+' --interface '+words.inputinterface1+' --manifest '+manifestdirectory+' --select '+selectedstream1+' --identity '+fileprefix+' '+output_hls_enable+' '+output_dash_enable+' --astreams '+astreams+' '+manifest_string;
-
-                    console.log('start command: ', start_cmd);
-
-                    responding = 1;
-                    exec(start_cmd, (err, stdout, stderr) => {
-                        if (err) {
-                            var retdata;
-                            var current_status = 'failed';
-
-                            console.log('Unable to run Docker');
-                            fs.unlinkSync(touchfile);
-                            obj = new Object();
-                            obj.status = current_status;
-                            retdata = JSON.stringify(obj);
-                            console.log(retdata);
-                            res.send(retdata);
-                        } else {
-                            var retdata;
-                            var current_status = 'success';
-
-                            console.log('Started Docker container');
-                            fs.unlinkSync(touchfile);
-
-                            obj = new Object();
-                            obj.status = current_status;
-                            retdata = JSON.stringify(obj);
-                            console.log(retdata);
-                            res.send(retdata);
-                        }
-                    });
-                }
-
-                if (operationmode === 'transcode') {
-                    var output_count = 0;
-                    var codec = words.videocodec;
-
-                    var video_bitrate1 = parseInt(words.video_bitrate1);
-                    var video_bitrate2 = parseInt(words.video_bitrate2);
-                    var video_bitrate3 = parseInt(words.video_bitrate3);
-                    var video_bitrate4 = parseInt(words.video_bitrate4);
-                    var resolution_string = '';
-                    var bitrate_string = '';
-                    if (video_bitrate1) {
-                        if (!isNaN(video_bitrate1)) {
-                            output_count++;
-                            resolution_string = words.outputresolution1;
-                            bitrate_string = words.video_bitrate1;
-                            if (video_bitrate2) {
-                                if (!isNaN(video_bitrate2)) {
-                                    output_count++;
-                                    resolution_string += ','+words.outputresolution2;
-                                    bitrate_string += ','+words.video_bitrate2;
-                                    if (video_bitrate3) {
-                                        if (!isNaN(video_bitrate3)) {
-                                            output_count++;
-                                            resolution_string += ','+words.outputresolution3;
-                                            bitrate_string += ','+words.video_bitrate3;
-                                            if (video_bitrate4) {
-                                                if (!isNaN(video_bitrate4)) {
-                                                    output_count++;
-                                                    resolution_string += ','+words.outputresolution4;
-                                                    bitrate_string += ','+words.video_bitrate4;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    //managementserverip
-                    //publishpoint1
-                    //cdnusername1
-                    //cdnpassword1
-                    //enablescte35
-                    //ipaddr_backup
-                    //inputinterface2
-                    //enablehls
-                    //enabledash
-
-                    var astreams = parseInt(words.audiosources);
-                    if (isNaN(astreams)) {
-                        astreams = 1;
-                    }
-                    var manifest_string = '';
-                    var manifestdirectory;
-                    if (words.manifestdirectory === null || words.manifestdirectory === '' || !words.manifestdirectory) {
-                        manifestdirectory = apacheFolder+'/hls';
-                    } else {
-                        manifestdirectory = words.manifestdirectory;
-                    }
-                    var hlsmanifest;
-                    if (words.hlsmanifest === null || words.hlsmanifest === '' || !words.hlsmanifest) {
-                        hlsmanifest = 'master.m3u8';
-                    } else {
-                        hlsmanifest = words.hlsmanifest;
-                    }
-                    var fmp4manifest;
-                    if (words.fmp4manifest === null || words.fmp4manifest === '' || !words.fmp4manifest) {
-                        fmp4manifest = 'masterfmp4.m3u8';
-                    } else {
-                        fmp4manifest = words.fmp4manifest;
-                    }
-                    var dashmanifest;
-                    if (words.dashmanifest === null || words.dashmanifest === '' || !words.dashmanifest) {
-                        dashmanifest = 'master.mpd';
-                    } else {
-                        dashmanifest = words.dashmanifest;
-                    }
-
-                    var output_dash_enable = '';
-                    if (words.enabledash === 'on') {
-                        output_dash_enable = '--dash';
-                    }
-                    var output_hls_enable = '';
-                    var output_scte35_enable = '';
-                    if (words.enablehls === 'on') {
-                        output_hls_enable = '--hls';
-                        if (words.enablescte35 === 'on') {
-                            output_scte35_enable = '--scte35';
-                        }
-                    }
-
-                    var gpuselect = parseInt(words.gpuselect);
-                    if (isNaN(gpuselect)) {
-                        gpuselect = 0;
-                    }
-
-                    var selectedstream1 = parseInt(words.selectedstream1);
-
-                    manifest_string += '--manifest-hls '+hlsmanifest+' ';
-                    manifest_string += '--manifest-fmp4 '+fmp4manifest+' ';
-                    manifest_string += '--manifest-dash '+dashmanifest;
-
-                    var gpu_mapping = '-e NVIDIA_DRIVER_CAPABILITIES=all -e NVIDIA_VISIBLE_DEVICES=all --gpus all';
-
-                    // enablestereo on by default for now
-                    // aspect not currently set
-                    var start_cmd = 'sudo docker run -itd --net=host --name livestream'+fileprefix+' --restart=unless-stopped --log-opt max-size=25m -v /var/tmp:/var/tmp -v '+configFolder+':'+configFolder+' -v '+statusFolder+':'+statusFolder+' '+gpu_mapping+' -v '+manifestdirectory+':'+manifestdirectory+' -v '+apacheFolder+':'+apacheFolder+' dockerfillet_transcode /usr/bin/fillet_transcode --sources 1 --window '+words.windowsize+' --segment '+words.segmentsize+' --transcode --gpu '+gpuselect+' --outputs '+output_count+' --vcodec '+codec+' --resolutions '+resolution_string+' --vrate '+bitrate_string+' --acodec aac --arate '+words.audiobitrate+' --aspect 16:9 '+output_scte35_enable+' --quality '+words.videoquality+' --stereo --ip '+words.ipaddr_primary+' --interface '+words.inputinterface1+' --manifest '+manifestdirectory+' --select '+selectedstream1+' --identity '+fileprefix+' '+output_hls_enable+' '+output_dash_enable+' --astreams '+astreams+' '+manifest_string;
-
-                    console.log('start command: ', start_cmd);
-
-                    responding = 1;
-                    exec(start_cmd, (err, stdout, stderr) => {
-                        if (err) {
-                            var retdata;
-                            var current_status = 'failed';
-
-                            console.log('Unable to run Docker');
-                            fs.unlinkSync(touchfile);
-                            obj = new Object();
-                            obj.status = current_status;
-                            retdata = JSON.stringify(obj);
-                            console.log(retdata);
-                            res.send(retdata);
-                        } else {
-                            var retdata;
-                            var current_status = 'success';
-
-                            console.log('Started Docker container');
-                            fs.unlinkSync(touchfile);
-
-                            obj = new Object();
-                            obj.status = current_status;
-                            retdata = JSON.stringify(obj);
-                            console.log(retdata);
-                            res.send(retdata);
-                        }
-                    });
-
-                }//transcode operation done
-            }
-            listedfiles++;
+    fs.closeSync(fs.openSync(service.lockfile, 'w'));
+    runCommand('sudo', command.args, commandTimeoutMs, (err, stdout, stderr) => {
+        safeUnlink(service.lockfile);
+        if (err) {
+            report_error('Unable to start service ' + service.fileprefix + ': ' + String(stderr || err.message).trim());
+            sendStatus(res, 'failed');
+        } else {
+            console.log('Started Docker container');
+            sendStatus(res, 'success');
         }
     });
-
-    if (!responding) {
-        var retdata;
-        var current_status = 'invalid';
-        obj = new Object();
-        obj.status = current_status;
-        retdata = JSON.stringify(obj);
-        console.log(retdata);
-        res.send(retdata);
-    }
 });
 
 function scan_response_video(streamindex, avtype, codec, width, height, framerate, bitrate, pid) {
@@ -1125,147 +1017,81 @@ function scan_response_audio(streamindex, avtype, codec, channels, samplerate, b
     this.pid = pid;
 }
 
-function scan_response_data(streamindex, avtype, codec, pid) {
-    this.streamindex = streamindex;
-    this.avtype = avtype;
-    this.codec = codec;
-    this.pid = pid;
-}
-
 app.post('/api/v1/scan', (req, res) => {
-    console.log('address: '+JSON.stringify(req.query.address));
-    console.log('interface: '+JSON.stringify(req.query.intf));
-
     var address = req.query.address;
-    var intf = req.query.intf;
+    console.log('scan address: ' + JSON.stringify(address) + ' interface: ' + JSON.stringify(req.query.intf));
 
-    console.log('address: '+address+' interface '+intf);
+    if (!validIpPort(address)) {
+        sendStatus(res, 'invalid');
+        return;
+    }
 
-    var words = req.body;
-    var input_sources = 1;
-    var i;
-    var programdata = [];
-    var descriptivedata = [];
+    // ffprobe's udp timeout is in microseconds - give up after 10 seconds without data,
+    // and kill it if it is still running after scanTimeoutMs
+    var args = ['-v', 'quiet', '-timeout', '10000000', '-print_format', 'json',
+                '-show_format', '-show_programs', 'udp://' + address + '?reuse=1'];
 
-    console.log('input_sources: ', input_sources);
-    for (i = 0; i < input_sources; i++) {
-        var retdata;
-        var scan_cmd = 'ffprobe -v quiet -timeout 20 -print_format json -show_format -show_programs udp://'+address+'?reuse=1';
+    runCommand('ffprobe', args, scanTimeoutMs, (err, stdout) => {
+        if (err) {
+            console.log('Unable to run ffprobe: ' + err.message);
+            sendStatus(res, 'failed');
+            return;
+        }
 
-        console.log('running: ', scan_cmd);
+        var parsed_data = safeJSONParse(stdout, 'ffprobe output');
+        if (!parsed_data || !Array.isArray(parsed_data.programs)) {
+            sendStatus(res, 'failed');
+            return;
+        }
 
-        exec(scan_cmd, (err, stdout, stderr) => {
-            if (err) {
-                var retdata;
-                var current_status = 'failed';
+        var programdata = [];
+        var descriptivedata = [];
 
-                console.log('Unable to run ffprobe');
+        parsed_data.programs.forEach(program => {
+            var streams = [];
+            var sources = 'ID:' + program.program_num;
+            var programstreams = Array.isArray(program.streams) ? program.streams : [];
 
-                obj = new Object();
-                obj.status = current_status;
-                retdata = JSON.stringify(obj);
-                console.log(retdata);
-                res.send(retdata);
-            } else {
-                var retdata;
-                var current_status = 'success';
+            programstreams.forEach((stream, s) => {
+                var codec_name = stream.codec_name;
+                var codec_type = stream.codec_type;
 
-                console.log('ffprobe run successfully');
-
-                var scan_data = stdout;
-
-                var parsed_data = JSON.parse(scan_data);
-                //var nb_streams = parsed_data.format.nb_streams;
-                var programs_list = parsed_data.programs;
-                var nb_programs = parsed_data.programs.length;
-
-                console.log('nb_programs ', nb_programs);
-                console.log('programs ', programs_list);
-
-                var s;
-                var p;
-                var sources = '';
-                for (p = 0; p < nb_programs; p++) {
-                    var new_stream;
-
-                    var program_id = parsed_data.programs[p].program_id;
-                    var program_num = parsed_data.programs[p].program_num;
-                    var nb_streams = parsed_data.programs[p].nb_streams;
-                    var pmt_pid = parsed_data.programs[p].pmt_pid;
-                    var streams = [];
-
-                    sources = 'ID:'+program_num;
-                    for (s = 0; s < nb_streams; s++) {
-                        var codec_name = parsed_data.programs[p].streams[s].codec_name;
-                        var codec_type = parsed_data.programs[p].streams[s].codec_type;
-
-                        console.log('codec: ', codec_name);
-                        if (codec_type === "video") {
-                            var width = parsed_data.programs[p].streams[s].width;
-                            var height = parsed_data.programs[p].streams[s].height;
-                            var bit_rate = parsed_data.programs[p].streams[s].bit_rate;
-                            var framerate = parsed_data.programs[p].streams[s].avg_frame_rate;
-                            var pid = parsed_data.programs[p].streams[s].id;
-
-                            sources += ' '+codec_name+' @ '+width+'x'+height+' '+framerate+' fps ';
-                            var service = new scan_response_video(s, codec_type, codec_name, width, height, framerate, bit_rate, pid);
-                            streams.push(service);
-                        } else if (codec_type === "audio") {
-                            var bit_rate = parsed_data.programs[p].streams[s].bit_rate;
-                            var channels = parsed_data.programs[p].streams[s].channels;
-                            var pid = parsed_data.programs[p].streams[s].id;
-                            var samplerate = parsed_data.programs[p].streams[s].sample_rate;
-                            if (channels == 1) {
-                                sources += '['+codec_name+' @ mono '+samplerate+'Hz] ';
-                            } else if (channels == 2) {
-                                sources += '['+codec_name+' @ stereo '+samplerate+'Hz] ';
-                            } else {
-                                sources += '['+codec_name+' @ 5.1 '+samplerate+'Hz] ';
-                            }
-
-                            var service = new scan_response_audio(s, codec_type, codec_name, channels, samplerate, bit_rate, pid);
-                            streams.push(service);
-                        } else {
-                            // do nothing for now
-                        }
+                if (codec_type === 'video') {
+                    sources += ' ' + codec_name + ' @ ' + stream.width + 'x' + stream.height + ' ' + stream.avg_frame_rate + ' fps ';
+                    streams.push(new scan_response_video(s, codec_type, codec_name, stream.width, stream.height, stream.avg_frame_rate, stream.bit_rate, stream.id));
+                } else if (codec_type === 'audio') {
+                    var channels = stream.channels;
+                    if (channels == 1) {
+                        sources += '[' + codec_name + ' @ mono ' + stream.sample_rate + 'Hz] ';
+                    } else if (channels == 2) {
+                        sources += '[' + codec_name + ' @ stereo ' + stream.sample_rate + 'Hz] ';
+                    } else {
+                        sources += '[' + codec_name + ' @ 5.1 ' + stream.sample_rate + 'Hz] ';
                     }
-                    descriptivedata.push(sources);
-                    programdata.push(streams);
+                    streams.push(new scan_response_audio(s, codec_type, codec_name, channels, stream.sample_rate, stream.bit_rate, stream.id));
                 }
+            });
+            descriptivedata.push(sources);
+            programdata.push(streams);
+        });
 
-                console.log("response: ", programdata);
+        var retdata = JSON.stringify({ scan_result: programdata });
+        var nextscan = scanFolder + '/' + address + '.json';
+        var nextscan2 = scanFolder + '/' + address + '_simple.json';
 
-                obj = new Object();
-                obj.scan_result = programdata;
-                var retdata = JSON.stringify(obj);
-
-                var nextscan = scanFolder+'/'+address+'.json';
-                fs.writeFile(nextscan, retdata, (err) => {
-                    if (err) {
-                        console.error(err);
-                        return;
-                    };
-                    console.log('Scan file has been created: ', nextscan);
-                });
-
-                console.log("description: ", descriptivedata);
-
-                obj2 = new Object();
-                obj2.sources = descriptivedata;
-                var retdata2 = JSON.stringify(obj2);
-                var nextscan2 = scanFolder+'/'+address+'_simple.json';
-                fs.writeFile(nextscan2, retdata2, (err) => {
-                    if (err) {
-                        console.error(err);
-                        return;
-                    };
-                    console.log('Scan file has been created: ', nextscan2);
-                });
-
-                res.send(retdata);
+        writeFileAtomic(nextscan, retdata, (werr) => {
+            if (werr) {
+                console.error(werr);
             }
         });
-    }
+        // the page asks for the simple version as soon as this request returns
+        writeFileAtomic(nextscan2, JSON.stringify({ sources: descriptivedata }), (werr) => {
+            if (werr) {
+                console.error(werr);
+            }
+            res.send(retdata);
+        });
+    });
 });
 
 function listed_service(serviceindex, servicenum) {
@@ -1274,30 +1100,8 @@ function listed_service(serviceindex, servicenum) {
 }
 
 app.get('/api/v1/list_services', (req, res) => {
-    console.log('requested to list services');
-
-    var files = fs.readdirSync(configFolder);
-    var serviceindex = 0;
-    var retdata;
-
-    // send list of services and quick status in json format
-    obj = new Object();
-
-    var services = [];
-    files.forEach(file => {
-        if (getExtension(file) == '.json') {
-            var fullfileConfig = configFolder+'/'+file;
-            var fileprefix = path.basename(fullfileConfig, '.json');
-            serviceindex++;
-            var service = new listed_service(serviceindex, fileprefix);
-            services.push(service);
-        }
-    })
-
-    obj.service_list = services;
-    retdata = JSON.stringify(obj);
-    //console.log(retdata);
-    res.send(retdata);
+    var services = listConfigFiles().map((file, i) => new listed_service(i + 1, path.basename(file, '.json')));
+    res.send(JSON.stringify({ service_list: services }));
 });
 
 function output_stream(height, width, video_bitrate) {
@@ -1313,265 +1117,204 @@ function input_stream(ip, port, input_interface, bitrate) {
     this.bitrate = bitrate;
 }
 
-app.get('/api/v1/get_service_status/:uid', (req, res) => {
-    console.log('getting signal status: ', req.params.uid);
+// status of a running service, from the status file fillet posts
+function status_from_fillet(words) {
+    var obj = {};
+    var current_output;
+    var current_input;
 
-    var files = fs.readdirSync(configFolder);
-    var listedfiles = 0;
-    var found = 0;
-    var sent = 0;
-    var locked = 0;
+    obj.uptime = words.data.system.uptime;
+    if (words.data.system["transcoding"] == 0) {
+        obj.filletmode = "repackage";
 
-    // use the config file to find the correct status file since
-    // they will have the same name but just in a different directory
-    files.forEach(file => {
-        if (getExtension(file) == '.json') {
-            var configindex = listedfiles + 1;
-            var fullfileStatus = statusFolder+'/'+file;
-            var fileprefix = path.basename(fullfileStatus, '.json');
-            console.log('get_service_status: checking configindex ', configindex, ' looking for ', req.params.uid);
-            if ((configindex == req.params.uid) || (fileprefix == req.params.uid)) {
-                var fullfileStatus = statusFolder+'/'+file;
-                var fullfileConfig = configFolder+'/'+file;
-                var fileprefix = path.basename(fullfileStatus, '.json');
-                var touchfile = statusFolder+'/'+fileprefix+'.lock';
-                if (!fs.existsSync(touchfile)) {
-                    if (fs.existsSync(fullfileStatus)) {
-                        var configdata = fs.readFileSync(fullfileStatus, 'utf8');
-                        if (configdata) {
-                            //console.log(configdata);
-                            var words = JSON.parse(configdata);
-                            var uptime;
+        var vstreams = [];
+        var astreams = [];
+        var local_input_interface;
 
-                            obj = new Object();
-                            var retdata;
-                            var current_output;
-                            var current_input;
-
-                            uptime = words.data.system.uptime;
-                            obj.uptime = uptime;
-                            if (words.data.system["transcoding"] == 0) {
-                                obj.filletmode = "repackage";
-
-                                var vstreams = [];
-                                var astreams = [];
-                                var input_interface;
-
-                                for (current_input = 0; current_input < words.data.vstreams.length; current_input++) {
-                                    var ip = words.data.vstreams[current_input]["source-ip"];
-                                    var port = words.data.vstreams[current_input]["port"];
-                                    var local_input_interface = words.data.vstreams[current_input]["interface"];
-                                    var bitrate = words.data.vstreams[current_input]["bitrate"];
-                                    var istream = new input_stream(ip, port, local_input_interface, bitrate);
-                                    vstreams.push(istream);
-                                }
-                                obj.vstreams = vstreams;
-
-                                for (current_input = 0; current_input < words.data.astreams.length; current_input++) {
-                                    var ip = words.data.astreams[current_input]["source-ip"];
-                                    var port = words.data.astreams[current_input]["port"];
-                                    var local_input_interface = words.data.astreams[current_input]["interface"];
-                                    var bitrate = words.data.astreams[current_input]["bitrate"];
-                                    var istream = new input_stream(ip, port, local_input_interface, bitrate);
-                                    astreams.push(istream);
-                                }
-                                obj.astreams = astreams;
-
-                                obj.input_interface = local_input_interface;
-
-                                obj.video_synchronizer_entries = words.data.system["video-synchronizer-entries"];
-                                obj.audio_synchronizer_entries = words.data.system["audio-synchronizer-entries"];
-                                obj.current_video_time = words.data.system["current-video-time"];
-                                obj.current_audio_time = words.data.system["current-audio-time"];
-                                obj.source_video_codec = words.data.system["source-video-codec"];
-                                obj.source_audio_codec = words.data.system["source-audio-codec"];
-                            } else {
-                                obj.filletmode = "transcode";
-                                obj.input_interface = words.data.source["interface"];
-                                obj.source_ip = words.data.source.stream0["source-ip"];
-                                obj.stream_select = words.data.source["stream-select"];
-                                obj.source_width = words.data.source.width;
-                                obj.source_height = words.data.source.height;
-                                obj.fpsnum = words.data.source.fpsnum;
-                                obj.fpsden = words.data.source.fpsden;
-                                obj.aspectnum = words.data.source.aspectnum;
-                                obj.aspectden = words.data.source.aspectden;
-                                obj.videomediatype = words.data.source.videomediatype;
-                                obj.audiomediatype0 = words.data.source.audiomediatype0;
-                                obj.audiomediatype1 = words.data.source.audiomediatype1;
-                                obj.audiochannelsinput0 = words.data.source.audiochannelsinput0;
-                                obj.audiochannelsinput1 = words.data.source.audiochannelsinput1;
-                                obj.audiochannelsoutput0 = words.data.source.audiochannelsoutput0;
-                                obj.audiochannelsoutput1 = words.data.source.audiochannelsoutput1;
-                                obj.audiosamplerate0 = words.data.source.audiosamplerate0;
-                                obj.audiosamplerate1 = words.data.source.audiosamplerate1;
-                                obj.gpu = words.data.system["gpu"];
-                                obj.video_codec = words.data.system.codec;
-                                obj.video_profile = words.data.system.profile;
-                                obj.video_quality = words.data.system.quality;
-                                obj.latency = words.data.system.latency;
-
-                                obj.outputs = words.data.output.outputs;
-
-                                var streams = [];
-                                for (current_output = 0; current_output < words.data.output.outputs; current_output++) {
-                                    var outputstream = 'stream'+current_output;
-                                    var height = words.data.output[outputstream]["output-height"];
-                                    var width = words.data.output[outputstream]["output-width"];
-                                    var video_bitrate = words.data.output[outputstream]["video-bitrate"];
-
-                                    var ostream = new output_stream(height, width, video_bitrate);
-                                    streams.push(ostream);
-                                }
-
-                                obj.output_streams = streams;
-                                obj.video_bitrate = words.data.source.stream0["video-bitrate"];
-                                obj.video_frames = words.data.source.stream0["video-received-frames"];
-                            }
-
-                            obj.input_signal = words.data.system["input-signal"];
-
-                            obj.window_size = words.data.system["window-size"];
-                            obj.segment_length = words.data.system["segment-length"];
-                            obj.hls_active = words.data.system["hls-active"];
-                            obj.dash_active = words.data.system["dash-fmp4-active"];
-
-                            obj.source_interruptions = words.data.system["source-interruptions"];
-                            obj.source_errors = words.data.system["source-errors"];
-                            obj.error_count = words.data.system.error_count;
-                            obj.transcoding = words.data.system.transcoding;
-                            obj.scte35 = words.data.system.scte35;
-
-                            obj.version = words.version;
-
-                            retdata = JSON.stringify(obj);
-
-                            //console.log(retdata);
-
-                            res.send(retdata);
-                            sent = 1;
-                            //return;
-                        }
-                    } else if (fs.existsSync(fullfileConfig)) {
-                        var configdata = fs.readFileSync(fullfileConfig, 'utf8');
-                        if (configdata) {
-                            //console.log(configdata);
-                            var words = JSON.parse(configdata);
-                            var uptime;
-
-                            obj = new Object();
-                            var retdata;
-                            var current_output;
-
-                            uptime = -1;
-                            obj.filletmode = words.filletmode;
-                            obj.uptime = uptime;
-                            obj.input_signal = 0;
-                            if (words.filletmode == "transcode") {
-                                obj.input_interface = words.inputinterface1;
-                                obj.source_ip = words.ipaddr_primary;
-                                obj.source_width = 0;
-                                obj.source_height = 0;
-                                obj.fpsnum = 0;
-                                obj.fpsden = 0;
-                                obj.aspectnum = 0;
-                                obj.aspectden = 0;
-                                obj.videomediatype = 0;
-                                obj.audiomediatype0 = 0;
-                                obj.audiomediatype1 = 0;
-                                obj.audiochannelsinput0 = 0;
-                                obj.audiochannelsinput1 = 0;
-                                obj.audiochannelsoutput0 = 0;
-                                obj.audiochannelsoutput1 = 0;
-                                obj.audiosamplerate0 = 48000;
-                                obj.audiosamplerate1 = 0;
-                                obj.gpu = 0;
-                                obj.window_size = words.windowsize;
-                                obj.segment_length = words.segmentsize;
-                                obj.hls_active = 0;//words.data.system["hls-active"];
-                                obj.dash_active = 0;//words.data.system["dash-fmp4-active"];
-                                obj.video_codec = 0;//words.data.system.codec;
-                                obj.video_profile = 0;//words.data.system.profile;
-                                obj.video_quality = 0;//words.data.system.quality;
-                                obj.stream_select = 0;
-                                obj.source_interruptions = 0;//words.data.system["source-interruptions"];
-                                obj.source_errors = 0;//words.data.system["source-errors"];
-                                obj.error_count = 0;//words.data.system.error_count;
-                                obj.transcoding = 1;//words.data.system.transcoding;
-                                obj.scte35 = 0;//words.data.system.scte35;
-                                obj.video_bitrate = 0;//words.data.source.stream0["video-bitrate"];
-                                obj.video_frames = 0;//words.data.source.stream0["video-received-frames"];
-                                obj.outputs = 0;//words.data.output.outputs;
-                                obj.version = "";
-                            } else {
-                                obj.input_interface = words.inputinterface;
-                                obj.videosources = words.videosources;
-                                obj.audiosources = words.audiosources;
-                                obj.repackage_source_video1 = words.source_video1;
-                                obj.repackage_source_video2 = words.source_video2;
-                                obj.repackage_source_video3 = words.source_video3;
-                                obj.repackage_source_video4 = words.source_video4;
-                                obj.repackage_source_video5 = words.source_video5;
-                                obj.repackage_source_video6 = words.source_video6;
-                                obj.repackage_source_video7 = words.source_video7;
-                                obj.repackage_source_video8 = words.source_video8;
-                                obj.repackage_source_audio1 = words.source_audio1;
-                                obj.repackage_source_audio2 = words.source_audio2;
-                                obj.hls_active = words.enablehls;
-                                obj.dash_active = words.enabledash;
-                                obj.window_size = words.windowsize;
-                                obj.segment_length = words.segmentsize;
-                                obj.scte35 = words.enablescte35;
-                                obj.outputs = 0;
-                                obj.version = "";
-                            }
-
-                            /*
-                            var streams = [];
-                            for (current_output = 0; current_output < words.data.output.outputs; current_output++) {
-                                var outputstream = 'stream'+current_output;
-                                var height = words.data.output[outputstream]["output-height"];
-                                var width = words.data.output[outputstream]["output-width"];
-                                var video_bitrate = words.data.output[outputstream]["video-bitrate"];
-
-                                var ostream = new output_stream(height, width, video_bitrate);
-                                streams.push(ostream);
-                            }
-                            */
-
-                            obj.output_streams = 0;//null;//streams;
-                            retdata = JSON.stringify(obj);
-
-                            //console.log(retdata);
-
-                            res.status(200);
-                            res.send(retdata);
-                            sent = 1;
-                            //return;
-                        }
-
-
-                    }
-                } else {
-                    locked = 1;
-                }
-            }
-            listedfiles++;
+        for (current_input = 0; current_input < words.data.vstreams.length; current_input++) {
+            var vstream = words.data.vstreams[current_input];
+            local_input_interface = vstream["interface"];
+            vstreams.push(new input_stream(vstream["source-ip"], vstream["port"], local_input_interface, vstream["bitrate"]));
         }
-    });
+        obj.vstreams = vstreams;
 
-    if (locked == 1) {
-        console.log('service is unavailable ', req.params.uid);
-        res.sendStatus(503);  // service unavailable
-    } else if (sent == 0) {
-        //let's provide basic configuration information instead of just an empty status
-        //that is the best we can do
+        for (current_input = 0; current_input < words.data.astreams.length; current_input++) {
+            var astream = words.data.astreams[current_input];
+            local_input_interface = astream["interface"];
+            astreams.push(new input_stream(astream["source-ip"], astream["port"], local_input_interface, astream["bitrate"]));
+        }
+        obj.astreams = astreams;
 
+        obj.input_interface = local_input_interface;
 
+        obj.video_synchronizer_entries = words.data.system["video-synchronizer-entries"];
+        obj.audio_synchronizer_entries = words.data.system["audio-synchronizer-entries"];
+        obj.current_video_time = words.data.system["current-video-time"];
+        obj.current_audio_time = words.data.system["current-audio-time"];
+        obj.source_video_codec = words.data.system["source-video-codec"];
+        obj.source_audio_codec = words.data.system["source-audio-codec"];
+    } else {
+        obj.filletmode = "transcode";
+        obj.input_interface = words.data.source["interface"];
+        obj.source_ip = words.data.source.stream0["source-ip"];
+        obj.stream_select = words.data.source["stream-select"];
+        obj.source_width = words.data.source.width;
+        obj.source_height = words.data.source.height;
+        obj.fpsnum = words.data.source.fpsnum;
+        obj.fpsden = words.data.source.fpsden;
+        obj.aspectnum = words.data.source.aspectnum;
+        obj.aspectden = words.data.source.aspectden;
+        obj.videomediatype = words.data.source.videomediatype;
+        obj.audiomediatype0 = words.data.source.audiomediatype0;
+        obj.audiomediatype1 = words.data.source.audiomediatype1;
+        obj.audiochannelsinput0 = words.data.source.audiochannelsinput0;
+        obj.audiochannelsinput1 = words.data.source.audiochannelsinput1;
+        obj.audiochannelsoutput0 = words.data.source.audiochannelsoutput0;
+        obj.audiochannelsoutput1 = words.data.source.audiochannelsoutput1;
+        obj.audiosamplerate0 = words.data.source.audiosamplerate0;
+        obj.audiosamplerate1 = words.data.source.audiosamplerate1;
+        obj.gpu = words.data.system["gpu"];
+        obj.video_codec = words.data.system.codec;
+        obj.video_profile = words.data.system.profile;
+        obj.video_quality = words.data.system.quality;
+        obj.latency = words.data.system.latency;
+
+        obj.outputs = words.data.output.outputs;
+
+        var streams = [];
+        for (current_output = 0; current_output < words.data.output.outputs; current_output++) {
+            var outputstream = words.data.output['stream' + current_output];
+            streams.push(new output_stream(outputstream["output-height"], outputstream["output-width"], outputstream["video-bitrate"]));
+        }
+
+        obj.output_streams = streams;
+        obj.video_bitrate = words.data.source.stream0["video-bitrate"];
+        obj.video_frames = words.data.source.stream0["video-received-frames"];
+    }
+
+    obj.input_signal = words.data.system["input-signal"];
+
+    obj.window_size = words.data.system["window-size"];
+    obj.segment_length = words.data.system["segment-length"];
+    obj.hls_active = words.data.system["hls-active"];
+    obj.dash_active = words.data.system["dash-fmp4-active"];
+
+    obj.source_interruptions = words.data.system["source-interruptions"];
+    obj.source_errors = words.data.system["source-errors"];
+    obj.error_count = words.data.system.error_count;
+    obj.transcoding = words.data.system.transcoding;
+    obj.scte35 = words.data.system.scte35;
+
+    obj.version = words.version;
+    return obj;
+}
+
+// status of a stopped service, from its configuration
+function status_from_config(words) {
+    var obj = {};
+
+    obj.filletmode = words.filletmode;
+    obj.uptime = -1;
+    obj.input_signal = 0;
+    if (words.filletmode == "transcode") {
+        obj.input_interface = words.inputinterface1;
+        obj.source_ip = words.ipaddr_primary;
+        obj.source_width = 0;
+        obj.source_height = 0;
+        obj.fpsnum = 0;
+        obj.fpsden = 0;
+        obj.aspectnum = 0;
+        obj.aspectden = 0;
+        obj.videomediatype = 0;
+        obj.audiomediatype0 = 0;
+        obj.audiomediatype1 = 0;
+        obj.audiochannelsinput0 = 0;
+        obj.audiochannelsinput1 = 0;
+        obj.audiochannelsoutput0 = 0;
+        obj.audiochannelsoutput1 = 0;
+        obj.audiosamplerate0 = 48000;
+        obj.audiosamplerate1 = 0;
+        obj.gpu = 0;
+        obj.window_size = words.windowsize;
+        obj.segment_length = words.segmentsize;
+        obj.hls_active = 0;
+        obj.dash_active = 0;
+        obj.video_codec = 0;
+        obj.video_profile = 0;
+        obj.video_quality = 0;
+        obj.stream_select = 0;
+        obj.source_interruptions = 0;
+        obj.source_errors = 0;
+        obj.error_count = 0;
+        obj.transcoding = 1;
+        obj.scte35 = 0;
+        obj.video_bitrate = 0;
+        obj.video_frames = 0;
+        obj.outputs = 0;
+        obj.version = "";
+    } else {
+        obj.input_interface = words.inputinterface;
+        obj.videosources = words.videosources;
+        obj.audiosources = words.audiosources;
+        obj.repackage_source_video1 = words.source_video1;
+        obj.repackage_source_video2 = words.source_video2;
+        obj.repackage_source_video3 = words.source_video3;
+        obj.repackage_source_video4 = words.source_video4;
+        obj.repackage_source_video5 = words.source_video5;
+        obj.repackage_source_video6 = words.source_video6;
+        obj.repackage_source_video7 = words.source_video7;
+        obj.repackage_source_video8 = words.source_video8;
+        obj.repackage_source_audio1 = words.source_audio1;
+        obj.repackage_source_audio2 = words.source_audio2;
+        obj.hls_active = words.enablehls;
+        obj.dash_active = words.enabledash;
+        obj.window_size = words.windowsize;
+        obj.segment_length = words.segmentsize;
+        obj.scte35 = words.enablescte35;
+        obj.outputs = 0;
+        obj.version = "";
+    }
+    obj.output_streams = 0;
+    return obj;
+}
+
+app.get('/api/v1/get_service_status/:uid', (req, res) => {
+    var service = findService(req.params.uid);
+    if (!service) {
         console.log('service was not found ', req.params.uid);
         res.sendStatus(404);  // service not found
-    } else {
-        //console.log('service was fine ', req.params.uid);
-        //res.sendStatus(200);
+        return;
     }
+
+    if (fs.existsSync(service.lockfile)) {
+        // being started or stopped
+        res.sendStatus(503);
+        return;
+    }
+
+    var obj = null;
+    if (fs.existsSync(service.statusfile)) {
+        var words = readJSONFile(service.statusfile);
+        if (words) {
+            try {
+                obj = status_from_fillet(words);
+            } catch (err) {
+                console.error('incomplete status for ' + service.fileprefix + ': ' + err.message);
+                res.sendStatus(503);
+                return;
+            }
+        }
+    } else {
+        var config = readJSONFile(service.configfile);
+        if (config) {
+            obj = status_from_config(config);
+        }
+    }
+
+    if (!obj) {
+        res.sendStatus(503);
+        return;
+    }
+    res.status(200);
+    res.send(JSON.stringify(obj));
 });

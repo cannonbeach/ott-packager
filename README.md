@@ -16,7 +16,7 @@ There are two ways to use this application.  The first and simplest method is us
 I would also appreciate any funding support, even if it is a one time donation.  I only work on this project in my spare time.  If there are specific features you would like to see, a funding donation goes a long way to make it happen.  I can also offer support services for deployment to address any devops type of issues, troubleshoot hardware (or software issues), or just offer general advice.
 <br>
 
-## Quickstart (NodeJS Web Application - Ubuntu 20.04 Server/Desktop)
+## Quickstart (NodeJS Web Application - Ubuntu 24.04 / 26.04 LTS Server/Desktop)
 
 If something doesn't work here for you, then please post a bug in GitHub.  I know this process can be a pain in the arse to get going especially given everyone has a different environment, so please be patient in following the instructions.  If you do have an issue, I am more than willing to help out.  I will soon be deprecating the CPU based transcoding since it requires a lot of my time to maintain both code pathways.
 
@@ -30,26 +30,23 @@ cannonbeach@insanitywave:$ git clone https://github.com/cannonbeach/ott-packager
 cannonbeach@insanitywave:$ cd ott-packager
 
 *IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT*
-(VERY IMPORTANT: Please advise - if you are planning to run on a NVIDIA GPU system, you need to make sure that prior to running setuptranscode.sh that the cudainclude and cudalib directories are set correctly in the script, otherwise it will fail to setup properly).  Please also make sure that MakefileTranscode also has the correct paths.
+GPU (NVENC) systems: install the NVIDIA driver (520 or newer) and the NVIDIA container toolkit
+before running the scripts:
+https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
 
-The Dockerfile is currently setup to use nvidia image for CUDA 12.1.1.  You can get the combo CUDA+Driver from here:
-https://developer.nvidia.com/cuda-12-1-1-download-archive
-You will download th file: cuda_12.1.1_530.30.02_linux.run
-And it will install the CUDA 12.1.1 and the NVIDIA Driver
+The CUDA toolkit is no longer needed.  setuptranscode.sh builds FFmpeg 9.1 with NVENC through
+nv-codec-headers, and FFmpeg loads the driver libraries at run time (the docker images are plain
+ubuntu images - the container toolkit provides the driver libraries).  setuptranscode.sh looks for
+an NVIDIA card; set FORCE_GPU=1 or FORCE_GPU=0 to choose the GPU or the software (x264/x265) build.
 
-You can get updated NVIDIA patch here to enable more encoding sessions on consumer hardware.  This works extremely well and you should install it for maximum performance!!
+You can get updated NVIDIA patch here to enable more encoding sessions on consumer hardware.
 https://github.com/keylase/nvidia-patch
-
-If you need a different version, you need to update the Dockerfile_Transcode to the correct base image and update all of the other corresponding paths.  Email if you need help.  I have limited access to a lot of GPU hardware and I am looking to get my hands on something that supports AV1.  You can donate or provide me with cloud credits or even some other arrangement.
-
 *IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT*
 
 cannonbeach@insanitywave:$ chmod +x setuptranscode.sh
 cannonbeach@insanitywave:$ ./setuptranscode.sh
 
-*IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT*
-(VERY IMPORTANT: If you are not compiling on an NVIDIA GPU system, when you get to the x265 setup (which is towards the end of the script execution, please set ENABLE_SHARED to OFF and set ENABLE_ASSEMLBY to ON, then hit the letter 'c' for configuration and then hit 'g' for generate and exit)
-*IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT* *IMPORTANT*
+(The x265 setup is no longer interactive.)
 
 cannonbeach@insanitywave:$ chmod +x setupsystem.sh
 cannonbeach@insanitywave:$ ./setupsystem.sh
@@ -68,7 +65,7 @@ You will notice that the Apache web server was also installed.  It allows you to
 
 ## More advanced quickstart (Command Line Packager or Encoder Mode)
 
-The software install guide here is for Ubuntu 20.04 server only, however, you can run this on older/newer versions of Ubuntu as well as in Docker containers for AWS/Google cloud based deployments.  I do not maintain a CentOS installation guide.
+The software install guide here is for Ubuntu 24.04 and 26.04 LTS server, however, you can run this on other versions of Ubuntu (the docker images must use the same Ubuntu release as the build machine) as well as in Docker containers for AWS/Google cloud based deployments.  I do not maintain a CentOS installation guide.
 
 ```
 ```

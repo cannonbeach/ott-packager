@@ -21,6 +21,12 @@
 ******************************************************************************/
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <syslog.h>
+#include <errno.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -138,7 +144,7 @@ typedef struct _decode_struct_ {
     int            cb;
 } decode_struct;
 
-static int quit_mux_pump_thread = 0;
+static atomic_int quit_mux_pump_thread = 0;
 static void *mux_pump_thread(void *context);
 
 uint32_t getbit(decode_struct *d)
@@ -146,6 +152,11 @@ uint32_t getbit(decode_struct *d)
     int idx = d->cb / 8;
     int ofs = d->cb % 8 + 1;
 
+    if (d->bitsize && (uint32_t)d->cb >= d->bitsize) {
+        // past the end of the nal - stop reading (returns zeros)
+        d->cb++;
+        return 0;
+    }
     d->cb++;
     return (d->start[idx] >> (8 - ofs)) & 0x01;
 }
@@ -166,12 +177,13 @@ uint32_t getegc(decode_struct *d)
     int r = 0;
     int i = 0;
 
-    while ((getbit(d) == 0) && (i < 32)) {
+    // i < 31: (1 << 32) on an int is undefined behaviour
+    while ((getbit(d) == 0) && (i < 31)) {
         i++;
     }
 
-    r = getbits(d,i);
-    r += (1 << i) - 1;
+    r = (int)getbits(d,i);
+    r += (int)((1u << i) - 1);
 
     return r;
 }
@@ -201,6 +213,10 @@ static int get_hevc_sps(source_context_struct *sdata, uint8_t *buffer, int buffe
             int nal_type = (buffer[i+3] & 0x7f) >> 1;
             if (parsing_sps) {
                 sps_size = buffer + i - sps_buffer;
+                if (sps_size <= 0 || sps_size > MAX_PRIVATE_DATA_SIZE) {
+                    // would overflow sdata->hevc_sps[MAX_PRIVATE_DATA_SIZE] - corrupt/odd stream
+                    return -1;
+                }
                 sdata->hevc_sps_size = sps_size;
                 memcpy(sdata->hevc_sps, sps_buffer, sps_size);
                 return 0;
@@ -228,6 +244,10 @@ static int get_hevc_pps(source_context_struct *sdata, uint8_t *buffer, int buffe
             int nal_type = (buffer[i+3] & 0x7f) >> 1;
             if (parsing_pps) {
                 pps_size = buffer + i - pps_buffer;
+                if (pps_size <= 0 || pps_size > MAX_PRIVATE_DATA_SIZE) {
+                    // would overflow sdata->hevc_pps[MAX_PRIVATE_DATA_SIZE] - corrupt/odd stream
+                    return -1;
+                }
                 sdata->hevc_pps_size = pps_size;
                 memcpy(sdata->hevc_pps, pps_buffer, pps_size);
                 return 0;
@@ -255,6 +275,10 @@ static int get_hevc_vps(source_context_struct *sdata, uint8_t *buffer, int buffe
             int nal_type = (buffer[i+3] & 0x7f) >> 1;
             if (parsing_vps) {
                 vps_size = buffer + i - vps_buffer;
+                if (vps_size <= 0 || vps_size > MAX_PRIVATE_DATA_SIZE) {
+                    // would overflow sdata->hevc_vps[MAX_PRIVATE_DATA_SIZE] - corrupt/odd stream
+                    return -1;
+                }
                 sdata->hevc_vps_size = vps_size;
                 memcpy(sdata->hevc_vps, vps_buffer, vps_size);
                 return 0;
@@ -282,6 +306,10 @@ static int get_h264_sps(source_context_struct *sdata, uint8_t *buffer, int buffe
             int nal_type = buffer[i+3] & 0x1f;
             if (parsing_sps) {
                 sps_size = buffer + i - sps_buffer;
+                if (sps_size <= 0 || sps_size > MAX_PRIVATE_DATA_SIZE) {
+                    // would overflow sdata->h264_sps[MAX_PRIVATE_DATA_SIZE] - corrupt/odd stream
+                    return -1;
+                }
                 sdata->h264_sps_size = sps_size;
                 memcpy(sdata->h264_sps, sps_buffer, sps_size);
                 return 0;
@@ -309,6 +337,10 @@ static int get_h264_pps(source_context_struct *sdata, uint8_t *buffer, int buffe
             int nal_type = buffer[i+3] & 0x1f;
             if (parsing_pps) {
                 pps_size = buffer + i - pps_buffer;
+                if (pps_size <= 0 || pps_size > MAX_PRIVATE_DATA_SIZE) {
+                    // would overflow sdata->h264_pps[MAX_PRIVATE_DATA_SIZE] - corrupt/odd stream
+                    return -1;
+                }
                 sdata->h264_pps_size = pps_size;
                 memcpy(sdata->h264_pps, pps_buffer, pps_size);
                 return 0;
@@ -354,6 +386,11 @@ static int find_and_decode_h264_sps(source_context_struct *sdata, uint8_t *buffe
 
                 d.start = buffer+i+4;
                 d.cb = 0;
+                // limit the bit reader to the data we actually have
+                d.bitsize = (buffer_size > i + 4) ? (uint32_t)(buffer_size - (i + 4)) * 8 : 0;
+                if (d.bitsize == 0) {
+                    return -1;
+                }
 
                 profile_idc = getbits(&d, 8);
                 fprintf(stderr,"PROFILE: %d\n", profile_idc);
@@ -492,16 +529,33 @@ void hlsmux_destroy(void *hlsmux)
     return;
 }
 
+// size of the state file written by hlsmux_save_state() for num_sources renditions
+static long hlsmux_state_size(int num_sources)
+{
+    return (long)(MAX_SOURCE_STREAMS * sizeof(source_context_struct)) +
+           (long)num_sources * (long)((5 + MAX_AUDIO_STREAMS * 5) * sizeof(int64_t)) +
+           (long)sizeof(time_t) + (long)sizeof(int);
+}
+
 static void hlsmux_save_state(fillet_app_struct *core, source_context_struct *sdata)
 {
     FILE *state_file;
     int num_sources = core->num_sources;
     int i;
     char state_filename[MAX_STREAM_NAME];
+    char temp_filename[MAX_STREAM_NAME];
+    int write_error;
 
     snprintf(state_filename,MAX_STREAM_NAME-1,"/var/tmp/hlsmux_state_%d", core->cd->identity);
+    snprintf(temp_filename,MAX_STREAM_NAME-1,"/var/tmp/hlsmux_state_%d.tmp", core->cd->identity);
 
-    state_file = fopen(state_filename,"wb");
+    // written to a temporary file and renamed, so a restart never finds half a file
+    state_file = fopen(temp_filename,"wb");
+    if (!state_file) {
+        syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to save the muxer state to %s: %s\n",
+               core->session_id, temp_filename, strerror(errno));
+        return;
+    }
 
     for (i = 0; i < MAX_SOURCE_STREAMS; i++) {
         fwrite(sdata, sizeof(source_context_struct), 1, state_file);
@@ -538,7 +592,18 @@ static void hlsmux_save_state(fillet_app_struct *core, source_context_struct *sd
     fwrite(&core->t_avail, sizeof(time_t), 1, state_file);
     fwrite(&core->timeset, sizeof(int), 1, state_file);
 
-    fclose(state_file);
+    write_error = ferror(state_file);
+    if (fclose(state_file) != 0 || write_error) {
+        syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to write the muxer state to %s\n",
+               core->session_id, temp_filename);
+        unlink(temp_filename);
+        return;
+    }
+    if (rename(temp_filename, state_filename) != 0) {
+        syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to rename %s: %s\n",
+               core->session_id, temp_filename, strerror(errno));
+        unlink(temp_filename);
+    }
     return;
 }
 
@@ -563,6 +628,17 @@ static int hlsmux_load_state(fillet_app_struct *core, source_context_struct *sda
 
     state_file = fopen(state_filename,"rb");
     if (state_file) {
+        struct stat st;
+
+        memset(&st, 0, sizeof(st));
+        // a state file from a different layout (other number of outputs or an
+        // older version) would be read into the wrong fields - start fresh instead
+        if (fstat(fileno(state_file), &st) != 0 || (long)st.st_size != hlsmux_state_size(num_sources)) {
+            syslog(LOG_WARNING,"SESSION:%d (HLSMUX) WARNING: ignoring muxer state %s (size %ld, expected %ld)\n",
+                   core->session_id, state_filename, (long)st.st_size, hlsmux_state_size(num_sources));
+            fclose(state_file);
+            return 0;
+        }
         for (i = 0; i < MAX_SOURCE_STREAMS; i++) {
             r = fread(sdata, sizeof(source_context_struct), 1, state_file);
             sdata++;
@@ -1178,7 +1254,9 @@ static int end_mp4_fragment(fillet_app_struct *core, stream_struct *stream, int 
             snprintf(stream_name, MAX_STREAM_NAME-1, "%s/segment%ld.mp4", local_dir, stream->file_sequence_number);
             snprintf(stream_name_link, MAX_STREAM_NAME-1, "%s/segment%ld.mp4", local_dir, segment_time); //stream->media_sequence_number);
             syslog(LOG_INFO,"HLSMUX: WRITING OUT %s (%s)\n", stream_name_link, stream_name);
-            symlink(stream_name, stream_name_link);
+            if (symlink(stream_name, stream_name_link) < 0 && errno != EEXIST) {
+                syslog(LOG_WARNING,"HLSMUX: unable to link %s -> %s (%s)\n", stream_name_link, stream_name, strerror(errno));
+            }
             send_signal(core, SIGNAL_SEGMENT_WRITTEN, stream_name_link);
 
             /*
@@ -1197,9 +1275,9 @@ static int end_mp4_fragment(fillet_app_struct *core, stream_struct *stream, int 
 
                     dataqueue_put_front(core->webdav_queue, msg);
                 } else {
-                    fprintf(stderr,"SESSION:%d (MAIN) ERROR: unable to obtain message! CHECK CPU RESOURCES!!! UNRECOVERABLE ERROR!!!\n",
-                            core->session_id);
-                    exit(0);
+                    // webdav upload is optional - skip this one instead of exit() from the mux thread
+                    syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to obtain message for webdav upload - skipping\n",
+                           core->session_id);
                 }
             }// end checking for cdn availability
             */
@@ -1245,7 +1323,9 @@ static int end_webvtt_fragment(fillet_app_struct *core, stream_struct *stream, i
             snprintf(stream_name, MAX_STREAM_NAME-1, "%s/segment%ld.vtt", local_dir, stream->file_sequence_number);
             snprintf(stream_name_link, MAX_STREAM_NAME-1, "%s/segment%ld.vtt", local_dir, segment_time);
             syslog(LOG_INFO,"HLSMUX: WRITING OUT %s (%s)\n", stream_name_link, stream_name);
-            symlink(stream_name, stream_name_link);
+            if (symlink(stream_name, stream_name_link) < 0 && errno != EEXIST) {
+                syslog(LOG_WARNING,"HLSMUX: unable to link %s -> %s (%s)\n", stream_name_link, stream_name, strerror(errno));
+            }
         }
     }
     return 0;
@@ -1272,7 +1352,8 @@ static int update_ts_video_manifest(fillet_app_struct *core, stream_struct *stre
         fprintf(stderr,"SESSION:%d (MAIN) ERROR: UNABLE TO WRITE VIDEO MANIFEST TO %s! UNRECOVERABLE ERROR!!!\n",
                 core->session_id,
                 stream_name);
-        exit(0);
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable to write video manifest - check disk/permissions");
+        _Exit(0);   // (exit() from a worker thread runs atexit handlers under the other threads)
     }
 
     fprintf(video_manifest,"#EXTM3U\n");
@@ -1316,9 +1397,9 @@ static int update_ts_video_manifest(fillet_app_struct *core, stream_struct *stre
             msg->buffer_type = WEBDAV_UPLOAD;
             dataqueue_put_front(core->webdav_queue, msg);
         } else {
-            fprintf(stderr,"SESSION:%d (MAIN) ERROR: unable to obtain message! CHECK CPU RESOURCES!!! UNRECOVERABLE ERROR!!!\n",
-                    core->session_id);
-            exit(0);
+            // webdav upload is optional - skip this one instead of exit() from the mux thread
+            syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to obtain message for webdav upload - skipping\n",
+                   core->session_id);
         }
     }// end checking for cdn availability
 
@@ -1383,9 +1464,9 @@ static int update_ts_audio_manifest(fillet_app_struct *core, stream_struct *stre
             msg->buffer_type = WEBDAV_UPLOAD;
             dataqueue_put_front(core->webdav_queue, msg);
         } else {
-            fprintf(stderr,"SESSION:%d (MAIN) ERROR: unable to obtain message! CHECK CPU RESOURCES!!! UNRECOVERABLE ERROR!!!\n",
-                    core->session_id);
-            exit(0);
+            // webdav upload is optional - skip this one instead of exit() from the mux thread
+            syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to obtain message for webdav upload - skipping\n",
+                   core->session_id);
         }
     }// end checking for cdn availability
 
@@ -1480,7 +1561,7 @@ static int write_ts_master_manifest(fillet_app_struct *core, source_context_stru
         video_bitrate = vstream->video_bitrate;
 #endif
 
-        fprintf(master_manifest,"#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=%d,CODECS=\"avc1.%2x%02x%02x,mp4a.40.2\",RESOLUTION=%dx%d,AUDIO=\"audio\"\n",
+        fprintf(master_manifest,"#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=%d,CODECS=\"avc1.%02x%02x%02x,mp4a.40.2\",RESOLUTION=%dx%d,AUDIO=\"audio\"\n",
                 video_bitrate,
                 sdata->h264_profile, //hex
                 sdata->midbyte,
@@ -1532,9 +1613,9 @@ static int write_ts_master_manifest(fillet_app_struct *core, source_context_stru
                 msg->buffer_type = WEBDAV_CREATE; //we will create the cdn_server directory
                 dataqueue_put_front(core->webdav_queue, msg);
             } else {
-                fprintf(stderr,"SESSION:%d (MAIN) ERROR: unable to obtain message! CHECK CPU RESOURCES!!! UNRECOVERABLE ERROR!!!\n",
-                        core->session_id);
-                exit(0);
+                // webdav upload is optional - skip this one instead of exit() from the mux thread
+                syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to obtain message for webdav upload - skipping\n",
+                       core->session_id);
             }
         }
         msg = (dataqueue_message_struct*)memory_take(core->fillet_msg_pool, sizeof(dataqueue_message_struct));
@@ -1544,9 +1625,9 @@ static int write_ts_master_manifest(fillet_app_struct *core, source_context_stru
             msg->buffer_type = WEBDAV_UPLOAD;
             dataqueue_put_front(core->webdav_queue, msg);
         } else {
-            fprintf(stderr,"SESSION:%d (MAIN) ERROR: unable to obtain message! CHECK CPU RESOURCES!!! UNRECOVERABLE ERROR!!!\n",
-                    core->session_id);
-            exit(0);
+            // webdav upload is optional - skip this one instead of exit() from the mux thread
+            syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to obtain message for webdav upload - skipping\n",
+                   core->session_id);
         }
     }// end checking for cdn availability
 
@@ -1957,7 +2038,7 @@ static int write_dash_master_manifest(fillet_app_struct *core, source_context_st
                         fps_num, fps_den,
                         video_bitrate);
             } else {
-                fprintf(master_manifest,"<Representation id=\"%d\" mimeType=\"video/mp4\" codecs=\"avc1.%2x%02x%02x\" width=\"%d\" height=\"%d\" frameRate=\"%d/%d\" bandwidth=\"%d\">\n",
+                fprintf(master_manifest,"<Representation id=\"%d\" mimeType=\"video/mp4\" codecs=\"avc1.%02x%02x%02x\" width=\"%d\" height=\"%d\" frameRate=\"%d/%d\" bandwidth=\"%d\">\n",
                         i,
                         lsdata->h264_profile, //hex
                         lsdata->midbyte,
@@ -1967,7 +2048,7 @@ static int write_dash_master_manifest(fillet_app_struct *core, source_context_st
                         video_bitrate);
             }
         } else {
-            fprintf(master_manifest,"<Representation id=\"%d\" mimeType=\"video/mp4\" codecs=\"avc1.%2x%02x%02x\" width=\"%d\" height=\"%d\" frameRate=\"%d/%d\" bandwidth=\"%d\">\n",
+            fprintf(master_manifest,"<Representation id=\"%d\" mimeType=\"video/mp4\" codecs=\"avc1.%02x%02x%02x\" width=\"%d\" height=\"%d\" frameRate=\"%d/%d\" bandwidth=\"%d\">\n",
                     i,
                     lsdata->h264_profile, //hex
                     lsdata->midbyte,
@@ -1987,7 +2068,7 @@ static int write_dash_master_manifest(fillet_app_struct *core, source_context_st
                     fps_num, fps_den,
                     video_bitrate);
         } else {
-            fprintf(master_manifest,"<Representation id=\"%d\" mimeType=\"video/mp4\" codecs=\"avc1.%2x%02x%02x\" width=\"%d\" height=\"%d\" frameRate=\"%d/%d\" bandwidth=\"%d\">\n",
+            fprintf(master_manifest,"<Representation id=\"%d\" mimeType=\"video/mp4\" codecs=\"avc1.%02x%02x%02x\" width=\"%d\" height=\"%d\" frameRate=\"%d/%d\" bandwidth=\"%d\">\n",
                     i,
                     lsdata->h264_profile, //hex
                     lsdata->midbyte,
@@ -2207,7 +2288,7 @@ static int write_mp4_master_manifest(fillet_app_struct *core, source_context_str
                         video_bitrate,
                         sdata->width, sdata->height);
             } else {
-                fprintf(master_manifest,"#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.%2x%02x%02x\",RESOLUTION=%dx%d,AUDIO=\"allaudio\"\n",
+                fprintf(master_manifest,"#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.%02x%02x%02x\",RESOLUTION=%dx%d,AUDIO=\"allaudio\"\n",
                         video_bitrate,
                         sdata->h264_profile, //hex
                         sdata->midbyte,
@@ -2215,7 +2296,7 @@ static int write_mp4_master_manifest(fillet_app_struct *core, source_context_str
                         sdata->width, sdata->height);
             }
         } else {
-            fprintf(master_manifest,"#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.%2x%02x%02x\",RESOLUTION=%dx%d,AUDIO=\"allaudio\"\n",
+            fprintf(master_manifest,"#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.%02x%02x%02x\",RESOLUTION=%dx%d,AUDIO=\"allaudio\"\n",
                     video_bitrate,
                     sdata->h264_profile, //hex
                     sdata->midbyte,
@@ -2223,7 +2304,7 @@ static int write_mp4_master_manifest(fillet_app_struct *core, source_context_str
                     sdata->width, sdata->height);
         }
 #else
-        fprintf(master_manifest,"#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.%2x%02x%02x\",RESOLUTION=%dx%d,AUDIO=\"allaudio\"\n",
+        fprintf(master_manifest,"#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.%02x%02x%02x\",RESOLUTION=%dx%d,AUDIO=\"allaudio\"\n",
                 video_bitrate,
                 sdata->h264_profile, //hex
                 sdata->midbyte,
@@ -2275,9 +2356,9 @@ static int end_ts_fragment(fillet_app_struct *core, stream_struct *stream, int s
 
             dataqueue_put_front(core->webdav_queue, msg);
         } else {
-            fprintf(stderr,"SESSION:%d (MAIN) ERROR: unable to obtain message! CHECK CPU RESOURCES!!! UNRECOVERABLE ERROR!!!\n",
-                    core->session_id);
-            exit(0);
+            // webdav upload is optional - skip this one instead of exit() from the mux thread
+            syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to obtain message for webdav upload - skipping\n",
+                   core->session_id);
         }
     }// end checking for cdn availability
 
@@ -2386,6 +2467,24 @@ void *mux_pump_thread(void *context)
             hlsmux->audio[i][j].fragments_published = 0;
             hlsmux->audio[i][j].discontinuity_adjustment = 0;
             hlsmux->audio[i][j].last_segment_time = 0;
+        }
+    }
+
+    for (i = 0; i < MAX_VIDEO_SOURCES; i++) {
+        int j;
+        int alloc_failed = (!hlsmux->video[i].muxbuffer || !hlsmux->video[i].pesbuffer ||
+                            !hlsmux->video[i].packettable || (i == 0 && !hlsmux->video[i].textbuffer));
+        for (j = 0; j < MAX_AUDIO_STREAMS; j++) {
+            if (!hlsmux->audio[i][j].muxbuffer || !hlsmux->audio[i][j].pesbuffer || !hlsmux->audio[i][j].packettable) {
+                alloc_failed = 1;
+            }
+        }
+        if (alloc_failed) {
+            // (these were used unchecked before)
+            fprintf(stderr,"SESSION:%d (HLSMUX) ERROR: unable to allocate muxer buffers - out of memory\n", core->session_id);
+            syslog(LOG_ERR,"SESSION:%d (HLSMUX) ERROR: unable to allocate muxer buffers - out of memory\n", core->session_id);
+            send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable to allocate muxer buffers - out of memory");
+            _Exit(0);
         }
     }
 
@@ -2563,7 +2662,8 @@ void *mux_pump_thread(void *context)
                         buffer[sp+1] == 0x00 &&
                         buffer[sp+2] == 0x01) {
                         int nal = buffer[sp+3] & 0x1f;
-                        int sei = buffer[sp+4];
+                        // the sei header below reads up to buffer[sp+14]
+                        int sei = (sp + 14 < frame->buffer_size) ? buffer[sp+4] : -1;
                         if (nal == 0x06 && sei == 4) {
                             if (buffer[sp+ 6] == 0xb5 && buffer[sp+ 7] == 0x00 &&
                                 buffer[sp+ 8] == 0x31 && buffer[sp+ 9] == 0x47 &&
@@ -2576,9 +2676,14 @@ void *mux_pump_thread(void *context)
                                 int current_idx;
 
                                 caption_count = (*(cbuf+1) & 0x1f);
-                                fprintf(stderr,"captions:%d\n", caption_count);
+                                if (core->cd->verbose) {
+                                    fprintf(stderr,"captions:%d\n", caption_count);
+                                }
 
-                                for (current_idx = 0; current_idx < caption_count; current_idx++) {
+                                // stop at the end of the frame - the cc triplets are not trusted
+                                for (current_idx = 0;
+                                     current_idx < caption_count && (cbuf + read_idx + 2) < (buffer + frame->buffer_size);
+                                     current_idx++) {
                                     uint8_t cc1 = *(cbuf+read_idx+1) & 0x7f;
                                     uint8_t cc2 = *(cbuf+read_idx+2) & 0x7f;
 
@@ -2610,7 +2715,9 @@ void *mux_pump_thread(void *context)
                                         if (caption_index == 0) {
                                             source_data[0].text_start_time = frame->full_time;
                                         }
-                                        source_data[0].caption_text[caption_index++] = ' ';
+                                        if (caption_index < MAX_TEXT_SIZE - 1) {   /* caption_text[] used to overflow */
+                                            source_data[0].caption_text[caption_index++] = ' ';
+                                        }
                                         source_data[0].caption_index = caption_index;
                                         read_idx += 3;
                                         continue;
@@ -2627,7 +2734,9 @@ void *mux_pump_thread(void *context)
                                                 if (caption_index == 0) {
                                                     source_data[0].text_start_time = frame->full_time;
                                                 }
-                                                source_data[0].caption_text[caption_index++] = '\n';
+                                                if (caption_index < MAX_TEXT_SIZE - 1) {   /* caption_text[] used to overflow */
+                                                    source_data[0].caption_text[caption_index++] = '\n';
+                                                }
                                                 source_data[0].caption_index = caption_index;
                                             } else if (cm == 6) {
                                                 //fprintf(stderr,"rollup\n");
@@ -2635,7 +2744,9 @@ void *mux_pump_thread(void *context)
                                                 if (caption_index == 0) {
                                                     source_data[0].text_start_time = frame->full_time;
                                                 }
-                                                source_data[0].caption_text[caption_index++] = '\n';
+                                                if (caption_index < MAX_TEXT_SIZE - 1) {   /* caption_text[] used to overflow */
+                                                    source_data[0].caption_text[caption_index++] = '\n';
+                                                }
                                                 source_data[0].caption_index = caption_index;
                                             } else if (cm == 7) {
                                                 //fprintf(stderr,"rollup\n");
@@ -2643,17 +2754,17 @@ void *mux_pump_thread(void *context)
                                                 if (caption_index == 0) {
                                                     source_data[0].text_start_time = frame->full_time;
                                                 }
-                                                source_data[0].caption_text[caption_index++] = '\n';
+                                                if (caption_index < MAX_TEXT_SIZE - 1) {   /* caption_text[] used to overflow */
+                                                    source_data[0].caption_text[caption_index++] = '\n';
+                                                }
                                                 source_data[0].caption_index = caption_index;
                                             } else if (cm == 13 || cm == 15) {
-                                                char temp_text[MAX_TEXT_SIZE];
-                                                if (cm == 13) {
-                                                    fprintf(stderr,"crlf\n");
-                                                } else if (cm == 15) {
-                                                    fprintf(stderr,"end!\n");
+                                                char temp_text[MAX_TEXT_SIZE+8];
+                                                size_t text_used;
+                                                if (core->cd->verbose) {
+                                                    fprintf(stderr,"caption(%s): %s\n", (cm == 13) ? "crlf" : "end",
+                                                            source_data[0].caption_text);
                                                 }
-                                                fprintf(stderr,"\n\n\ncaption: %s\n\n\n",
-                                                        source_data[0].caption_text);
                                                 syslog(LOG_INFO,"CAPTION:%s\n",
                                                        source_data[0].caption_text);
 
@@ -2671,17 +2782,27 @@ void *mux_pump_thread(void *context)
                                                     seconds_start = 0;
                                                 }
 
-                                                snprintf(temp_text, MAX_TEXT_SIZE-1, "00:00:00:%02d.000 --> 00:00:00:%02d.000\n",
+                                                // WebVTT cue timings are [hh:]mm:ss.ttt - the old
+                                                // "00:00:00:%02d.000" had four fields and is not valid WebVTT
+                                                snprintf(temp_text, sizeof(temp_text), "00:00:%02d.000 --> 00:00:%02d.000\n",
                                                          seconds_start,
                                                          seconds_end);
-                                                strncat(hlsmux->video[0].textbuffer,
-                                                        temp_text,
-                                                        MAX_TEXT_BUFFER-1);
+                                                // strncat's limit is what to copy, not the destination size,
+                                                // so bound it by the space that is actually left
+                                                text_used = strlen(hlsmux->video[0].textbuffer);
+                                                if (text_used < MAX_TEXT_BUFFER - 1) {
+                                                    strncat(hlsmux->video[0].textbuffer,
+                                                            temp_text,
+                                                            MAX_TEXT_BUFFER - 1 - text_used);
+                                                }
 
-                                                snprintf(temp_text, MAX_TEXT_SIZE-1, "%s\n\n", source_data[0].caption_text);
-                                                strncat(hlsmux->video[0].textbuffer,
-                                                        temp_text,
-                                                        MAX_TEXT_BUFFER-1);
+                                                snprintf(temp_text, sizeof(temp_text), "%s\n\n", source_data[0].caption_text);
+                                                text_used = strlen(hlsmux->video[0].textbuffer);
+                                                if (text_used < MAX_TEXT_BUFFER - 1) {
+                                                    strncat(hlsmux->video[0].textbuffer,
+                                                            temp_text,
+                                                            MAX_TEXT_BUFFER - 1 - text_used);
+                                                }
 
                                                 memset(source_data[0].caption_text,0,MAX_TEXT_SIZE);
                                                 source_data[0].caption_index = 0;
@@ -2707,14 +2828,20 @@ void *mux_pump_thread(void *context)
                                                 if (caption_index == 0) {
                                                     source_data[0].text_start_time = frame->full_time;
                                                 }
-                                                source_data[0].caption_text[caption_index++] = cc1;
-                                                source_data[0].caption_text[caption_index++] = cc2;
+                                                if (caption_index < MAX_TEXT_SIZE - 1) {   /* caption_text[] used to overflow */
+                                                    source_data[0].caption_text[caption_index++] = cc1;
+                                                }
+                                                if (caption_index < MAX_TEXT_SIZE - 1) {   /* caption_text[] used to overflow */
+                                                    source_data[0].caption_text[caption_index++] = cc2;
+                                                }
                                                 source_data[0].caption_index = caption_index;
                                             }
                                         }
-                                        fprintf(stderr,"(%d)  current:%s\n",
-                                                source_data[0].caption_index,
-                                                source_data[0].caption_text);
+                                        if (core->cd->verbose) {   // was printed for every caption byte pair
+                                            fprintf(stderr,"(%d)  current:%s\n",
+                                                    source_data[0].caption_index,
+                                                    source_data[0].caption_text);
+                                        }
                                         read_idx += 3;
                                         continue;
                                     }
@@ -2764,7 +2891,8 @@ void *mux_pump_thread(void *context)
                     } else {
                         //find_and_decode_hevc_sps(&source_data[source], frame->buffer, frame->buffer_size);
                         fprintf(stderr,"ERROR: NOT YET SUPPORTED!! HEVC REPACKAGING WITHOUT TRANSCODING\n");
-                        exit(0);
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "HEVC repackaging without transcoding is not supported");
+                        _Exit(0);
                     }
 #else
                     source_data[source].width = 1920;//source_data[source].width;
@@ -2775,10 +2903,12 @@ void *mux_pump_thread(void *context)
                     source_data[source].hevc_profile = 0;
 #endif
                 }
-                fprintf(stderr,"CHECKING SPS:%d PPS:%d VPS:%d\n",
-                        source_data[source].hevc_sps_size,
-                        source_data[source].hevc_pps_size,
-                        source_data[source].hevc_vps_size);
+                if (core->cd->verbose) {   // was printed for every hevc frame
+                    fprintf(stderr,"CHECKING SPS:%d PPS:%d VPS:%d\n",
+                            source_data[source].hevc_sps_size,
+                            source_data[source].hevc_pps_size,
+                            source_data[source].hevc_vps_size);
+                }
                 if (source_data[source].hevc_sps_size == 0) {
                     get_hevc_sps(&source_data[source], frame->buffer, frame->buffer_size);
                     syslog(LOG_INFO,"HLSMUX: SAVING HEVC SPS: SIZE:%d\n", source_data[source].hevc_sps_size);
@@ -2876,8 +3006,7 @@ void *mux_pump_thread(void *context)
                         // convert buffer into base64 data for inclusion into MPD file
                         // write out to file for debug mode purposes
                         //fwrite(hlsmux->video[source].fmp4->buffer, 1, hlsmux->video[source].fmp4->buffer_offset, hlsmux->video[source].output_fmp4_file);
-#if 1 // DEBUG
-                        {
+                        if (core->cd->verbose) {  // debug aid - was unconditional and wrote into the cwd
                             FILE *debug_init_file = NULL;
                             debug_init_file = fopen("init_youtube.mp4","wb");
                             if (debug_init_file) {
@@ -2885,7 +3014,6 @@ void *mux_pump_thread(void *context)
                                 fclose(debug_init_file);
                             }
                         }
-#endif // #if 1
 
                         fmp4_file_finalize(hlsmux->video[source].fmp4);
                         hlsmux->video[source].fmp4 = NULL;
@@ -3132,6 +3260,12 @@ void *mux_pump_thread(void *context)
                         int video_bitrate;
                         int audio_bitrate;
 
+                        // the previous segment's handle was simply overwritten here
+                        // (leaking the 16MB buffer and every queued fragment per segment)
+                        if (hlsmux->video[source].fmp4) {
+                            fmp4_file_finalize(hlsmux->video[source].fmp4);
+                            hlsmux->video[source].fmp4 = NULL;
+                        }
                         hlsmux->video[source].fmp4 = fmp4_file_create_youtube(MEDIA_TYPE_H264,
                                                                               MEDIA_TYPE_AAC,
                                                                               VIDEO_CLOCK, // timescale for H264 video
@@ -3373,6 +3507,11 @@ void *mux_pump_thread(void *context)
                     audio_stream_struct *astream = (audio_stream_struct*)core->source_audio_stream[source].audio_stream;
                     int fragment_duration;
 
+                    if (frame->media_type == MEDIA_TYPE_AAC && frame->buffer_size < 7) {
+                        // too short for an adts header - try again with the next frame
+                        source_data[source].start_time_audio[sub_stream] = -1;
+                        goto skip_sample;
+                    }
                     if (frame->media_type == MEDIA_TYPE_AAC) {
                         // decode the initial parameters
                         // 0xfff - 12-bits of sync code
@@ -3408,7 +3547,8 @@ void *mux_pump_thread(void *context)
                     } else if (frame->media_type == MEDIA_TYPE_AC3) {
                         int pos;
                         // still needs to be finished
-                        for (pos = 0; pos < frame->buffer_size; pos++) {
+                        // reads up to curaudio[pos+6] below
+                        for (pos = 0; pos + 6 < frame->buffer_size; pos++) {
                             uint8_t *curaudio = frame->buffer;
                             if (curaudio[pos] == 0x0b && curaudio[pos+1] == 0x77) {  // ac3 sync code
                                 uint8_t *syncdata;
@@ -3442,6 +3582,11 @@ void *mux_pump_thread(void *context)
                                                                               AUDIO_CLOCK, //astream->audio_samplerate, // timescale for AAC audio (48kHz)
                                                                               0x15c7,                    // english language code
                                                                               fragment_length);          // fragment length in seconds
+                    if (!hlsmux->audio[source][sub_stream].fmp4) {
+                        fprintf(stderr,"HLSMUX: ERROR - out of memory creating audio fmp4 context\n");
+                        source_data[source].start_time_audio[sub_stream] = -1;
+                        goto skip_sample;
+                    }
 
                     // todo-ac3 version of this is not finished
                     fmp4_audio_track_create(hlsmux->audio[source][sub_stream].fmp4,
@@ -3477,9 +3622,16 @@ void *mux_pump_thread(void *context)
                     hlsmux->audio[source][sub_stream].fmp4 = NULL;
 
                     start_delta = (int64_t)source_data[source].start_time_video - (int64_t)source_data[source].start_time_audio[sub_stream];
-                    fragment_duration = frame->duration * astream->audio_samplerate / AUDIO_CLOCK;
+                    // 64-bit product: duration * samplerate overflowed int (found with ubsan,
+                    // e.g. 163680 * 48000)
+                    fragment_duration = (int)(((int64_t)frame->duration * (int64_t)astream->audio_samplerate) / AUDIO_CLOCK);
                     if (astream->audio_object_type == 5) { // sbr
                         fragment_duration = fragment_duration << 1;
+                    }
+                    if (fragment_duration <= 0) {
+                        // first frame has no duration yet (or the sample rate was not
+                        // recognized) - assume one aac frame instead of dividing by zero
+                        fragment_duration = 1024;
                     }
                     syslog(LOG_INFO,"HLSMUX: START DELTA: %ld (START_VIDEO:%ld START_AUDIO:%ld)\n",
                            start_delta,
@@ -3489,10 +3641,10 @@ void *mux_pump_thread(void *context)
                         // add silence audio to align samples for fmp4
                         //aac_quiet_6
                         //aac_quiet_2
-                        astream->audio_samples_to_add = (int)(((abs(start_delta) * astream->audio_samplerate / (double)VIDEO_CLOCK) / fragment_duration)+0.5);
+                        astream->audio_samples_to_add = (int)(((llabs(start_delta) * astream->audio_samplerate / (double)VIDEO_CLOCK) / fragment_duration)+0.5);
                         syslog(LOG_INFO,"HLSMUX: ADDING %d SILENT SAMPLES TO MAINTAIN A/V SYNC\n", astream->audio_samples_to_add);
                     } else {
-                        astream->audio_samples_to_drop = (int)(((abs(start_delta) * astream->audio_samplerate / (double)VIDEO_CLOCK) / fragment_duration)+0.5);
+                        astream->audio_samples_to_drop = (int)(((llabs(start_delta) * astream->audio_samplerate / (double)VIDEO_CLOCK) / fragment_duration)+0.5);
                         syslog(LOG_INFO,"HLSMUX: REMOVING %d SAMPLES TO MAINTAIN A/V SYNC\n", astream->audio_samples_to_drop);
                     }
                 }
@@ -3565,10 +3717,16 @@ void *mux_pump_thread(void *context)
                 //source_data[source].full_time[hlsmux->audio[source][sub_stream].file_sequence_number] = frame->full_time;
 
                 if (hlsmux->audio[source][sub_stream].fragments_published > core->cd->window_size) {
-                    fprintf(stderr,"\n\n\n\n\nHLSMUX: UPDATING AUDIO MANIFEST: SOURCE:%d SUB_STREAM:%d\n\n\n\n", source, sub_stream);
-                    update_ts_audio_manifest(core, &hlsmux->audio[source][sub_stream], source, sub_stream,
-                                             source_data[source].source_discontinuity,
-                                             &source_data[source]);
+                    if (core->cd->verbose) {
+                        fprintf(stderr,"HLSMUX: UPDATING AUDIO MANIFEST: SOURCE:%d SUB_STREAM:%d\n", source, sub_stream);
+                    }
+                    // gated like the video side - this wrote a TS audio playlist even
+                    // when only fMP4/DASH output was enabled
+                    if (core->cd->enable_ts_output) {
+                        update_ts_audio_manifest(core, &hlsmux->audio[source][sub_stream], source, sub_stream,
+                                                 source_data[source].source_discontinuity,
+                                                 &source_data[source]);
+                    }
                     if (core->cd->enable_fmp4_output) {
                         update_mp4_audio_manifest(core, &hlsmux->audio[source][sub_stream], source,
                                                   sub_stream, source_data[source].source_discontinuity,
@@ -3643,7 +3801,7 @@ void *mux_pump_thread(void *context)
             if (core->cd->enable_youtube_output) {
                 audio_stream_struct *astream = (audio_stream_struct*)core->source_stream[source].audio_stream[sub_stream];
                 double fragment_timestamp = frame->pts;
-                int fragment_duration = frame->duration * astream->audio_samplerate / (double)AUDIO_CLOCK;
+                int fragment_duration = (double)frame->duration * astream->audio_samplerate / (double)AUDIO_CLOCK;  // multiply in double - int*int could overflow
 
                 if (astream->audio_object_type == 5) { // sbr
                     fragment_duration = fragment_duration << 1;
@@ -3662,7 +3820,7 @@ void *mux_pump_thread(void *context)
                         // FIX FIX FIX FIX FIX
                         audio_stream_struct *astream = (audio_stream_struct*)core->source_audio_stream[source].audio_stream;//[sub_stream];
                         double fragment_timestamp = frame->pts;
-                        int fragment_duration = frame->duration * astream->audio_samplerate / (double)AUDIO_CLOCK;
+                        int fragment_duration = (double)frame->duration * astream->audio_samplerate / (double)AUDIO_CLOCK;  // multiply in double - int*int could overflow
 
                         if (astream->audio_object_type == 5) { // sbr
                             fragment_duration = fragment_duration << 1;

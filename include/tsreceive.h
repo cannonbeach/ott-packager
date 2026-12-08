@@ -28,6 +28,7 @@ typedef struct _udp_thread_data_struct_ {
     int               source_index;
     char              udp_source_ipaddr[MAX_STR_SIZE];
     int               udp_source_port;
+    int               media_filter;   // TS_MEDIA_ALL, TS_MEDIA_VIDEO or TS_MEDIA_AUDIO
 } udp_thread_data_struct;
 
 void *udp_source_thread(void *context);

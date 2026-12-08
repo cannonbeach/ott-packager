@@ -17,6 +17,13 @@ EOF
 
 echo "Current fillet version: ${version}"
 
+# the runtime images must use the same Ubuntu release as this build host (glibc)
+UBUNTU_VERSION=$(. /etc/os-release && echo "$VERSION_ID")
+if [ -z "$UBUNTU_VERSION" ]; then
+    UBUNTU_VERSION=24.04
+fi
+echo "Building docker images on ubuntu:${UBUNTU_VERSION}"
+
 echo "Building packager fillet"
 make -f MakefileRepackage clean
 make -f MakefileRepackage
@@ -32,14 +39,29 @@ cp fillet_repackage ./docker_repackage
 pushd docker_repackage
 #sudo docker build -t dockerfillet_repackage .
 #sudo docker save -o dockerfillet_repackage.tar dockerfillet_repackage
-sudo docker buildx build . -t dockerfillet_repackage --output=type=tar,dest=dockerfillet_repackage.tar
-sudo docker buildx build . -t dockerfillet_repackage
+sudo docker buildx build . --build-arg UBUNTU_VERSION=${UBUNTU_VERSION} -t dockerfillet_repackage --output=type=tar,dest=dockerfillet_repackage.tar
+sudo docker buildx build . --build-arg UBUNTU_VERSION=${UBUNTU_VERSION} -t dockerfillet_repackage
 popd
 sudo cp ./docker_repackage/dockerfillet_repackage.tar .
 
 echo "Building transcoder fillet"
 make -f MakefileTranscode clean
-make -f MakefileTranscode
+# same choice as setuptranscode.sh: NVENC when an NVIDIA card is present (or FORCE_GPU=1),
+# otherwise the x264/x265 software encoder version
+if [ -n "${FORCE_GPU:-}" ]; then
+    gpu_build="${FORCE_GPU}"
+elif lspci -nn 2>/dev/null | grep -Ei '3d|display|vga' | grep -q 'NVIDIA'; then
+    gpu_build=1
+else
+    gpu_build=0
+fi
+if [ "$gpu_build" = "1" ]; then
+    echo "Building fillet_transcode with NVENC"
+    make -f MakefileTranscode
+else
+    echo "Building fillet_transcode with x264/x265"
+    make -f MakefileTranscode ENABLE_GPU=
+fi
 if [ -f fillet_transcode ]
 then
     echo "fillet_transcode build completed successfully!"
@@ -52,8 +74,8 @@ cp fillet_transcode ./docker_transcode
 pushd docker_transcode
 #sudo docker build -t dockerfillet_transcode .
 #sudo docker save -o dockerfillet_transcode.tar dockerfillet_transcode
-sudo docker buildx build . -t dockerfillet_transcode --output=type=tar,dest=dockerfillet_transcode.tar
-sudo docker buildx build . -t dockerfillet_transcode
+sudo docker buildx build . --build-arg UBUNTU_VERSION=${UBUNTU_VERSION} -t dockerfillet_transcode --output=type=tar,dest=dockerfillet_transcode.tar
+sudo docker buildx build . --build-arg UBUNTU_VERSION=${UBUNTU_VERSION} -t dockerfillet_transcode
 popd
 sudo cp ./docker_transcode/dockerfillet_transcode.tar .
 

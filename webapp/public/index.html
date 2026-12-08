@@ -1,1189 +1,1167 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <title>Fillet Content Publishing Control</title>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fillet Content Publishing Control</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
+/* look and feel shared with opensrthub */
+:root {
+  --bg-primary: #0a0e14;
+  --bg-secondary: #131920;
+  --bg-card: #1a2028;
+  --bg-elevated: #242c38;
+  --border-color: #2a3542;
+  --text-primary: #e6edf3;
+  --text-secondary: #8b949e;
+  --text-muted: #6e7681;
+  --accent-blue: #58a6ff;
+  --accent-cyan: #39d4e0;
+  --accent-green: #3fb950;
+  --accent-red: #f85149;
+  --accent-orange: #d29922;
+  --accent-purple: #a371f7;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.3);
+  --shadow-md: 0 4px 12px rgba(0,0,0,0.4);
+  --shadow-lg: 0 8px 24px rgba(0,0,0,0.5);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'DejaVu Sans Mono', monospace;
+}
+
 * {
-    box-sizing: border-box;
-    font-family: Arial, Helvetica, sans-serif;
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+/* the hidden attribute must win over the display of .btn and friends */
+[hidden] {
+  display: none !important;
 }
 
 body {
-  margin: 0;
-    font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  line-height: 1.5;
+  min-height: 100vh;
 }
 
-/* Style the top navigation bar */
-.topnav {
-    overflow: hidden;
-    background-color: #800;
-    text-align: center;
-    padding: 5px 5px;
-    color: #fff;
-    font-size: 1.5em;
+/* Header */
+.header {
+  background: linear-gradient(180deg, var(--bg-secondary) 0%, var(--bg-primary) 100%);
+  border-bottom: 1px solid var(--border-color);
+  padding: 1rem 2rem;
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  backdrop-filter: blur(12px);
 }
 
-/* Style the topnav links */
-.topnav a {
-    float: left;
-    display: block;
-    color: #fff;
-    text-align: center;
-    padding: 14px 16px;
-    text-decoration: none;
+.header-content {
+  max-width: 1600px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2rem;
 }
 
-/* Change color on hover */
-.topnav a:hover {
-    background-color: #001f3f;
-    color: black;
+.logo {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
 }
 
-/* Style the content */
-.content {
-    background-color: #ddd;
-    padding: 10px;
-    height: 800px;
+.logo-icon {
+  width: 40px;
+  height: 40px;
+  background: linear-gradient(135deg, var(--accent-cyan), var(--accent-blue));
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 1.1rem;
+  color: var(--bg-primary);
 }
 
-/* Style the footer */
-.footer {
-    background-color: #0074D9;
-    padding: 10px;
+.logo-text {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
-section {
-   position: relative;
-   border: 1px solid #000;
-   padding-top: 37px;
-   background: #500;
+.logo-text span {
+  color: var(--accent-cyan);
 }
 
-section.anchortable {
-   position: absolute;
-   top:510px;
-   left:50px;
-   box-shadow: 0 0 15px #333;
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
 }
 
-section.configtable {
-   position: relative;
-   width: 95%;
-   left:15px;
-   margin-right:30px;
-   box-shadow: 0 0 15px #333;
-   color: black;
+.meta-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 
-section.controls {
-   position: absolute;
-   top:125px;
-   left:50px;
-   box-shadow: 0 0 15px #333;
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green);
+  animation: pulse 2s infinite;
 }
 
-section.cpustatusinfo {
-   position: absolute;
-   top:240px;
-   left:50px;
-   box-shadow: 0 0 15px #333;
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
 }
 
-section.gpustatusinfo {
-   position: absolute;
-   top:375px;
-   left:50px;
-   box-shadow: 0 0 15px #333;
-}
-.container {
-   overflow-y: auto;
-   height: auto;
-   width: auto;
+/* Navigation */
+.nav {
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-color);
+  padding: 0 2rem;
 }
 
-table {
-   border-spacing: 3px;
-   width:100%;
+.nav-content {
+  max-width: 1600px;
+  margin: 0 auto;
+  display: flex;
+  gap: 0.5rem;
 }
 
-td + td {
-   border-left:1px solid #eee;
+.nav-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  padding: 1rem 1.25rem;
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+  position: relative;
+  transition: color 0.2s;
 }
 
-td, th {
-   border-bottom:1px solid #eee;
-   background: #ddd;
-   color: #000;
-   padding: 5px 15px;
+.nav-btn:hover {
+  color: var(--text-primary);
 }
 
-th {
-   height: 0;
-   line-height: 0;
-   padding-top: 0;
-   padding-bottom: 0;
-   color: transparent;
-   border: none;
-   white-space: nowrap;
+.nav-btn.active {
+  color: var(--accent-cyan);
 }
 
-th div{
-   position: absolute;
-   background: transparent;
-   color: #fff;
-   padding: 10px 15px;
-   top: 0;
-   margin-left: -15px;
-   line-height: normal;
-   border-left: 1px solid #800;
+.nav-btn.active::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  left: 1rem;
+  right: 1rem;
+  height: 2px;
+  background: var(--accent-cyan);
+  border-radius: 2px 2px 0 0;
 }
 
-th:first-child div{
-   border: none;
+.nav-btn-new {
+  background: var(--accent-blue);
+  color: var(--bg-primary) !important;
+  border-radius: var(--radius-sm);
+  margin: 0.5rem 0;
+  padding: 0.6rem 1rem;
 }
 
-.row {
-   display: -ms-flexbox; /* IE10 */
-   display: flex;
-   -ms-flex-wrap: wrap; /* IE10 */
-   flex-wrap: wrap;
-   margin: 0 -16px;
+.nav-btn-new:hover {
+  background: var(--accent-cyan);
 }
 
-.col-25 {
-   -ms-flex: 25%; /* IE10 */
-   flex: 25%;
+.nav-btn:disabled {
+  opacity: 0.5;
+  cursor: progress;
 }
 
-.col-50 {
-   -ms-flex: 50%; /* IE10 */
-   flex: 50%;
+.nav-spacer { flex: 1 1 auto; }
+
+@media (max-width: 720px) {
+  .nav-content { flex-wrap: wrap; }
+  .nav-spacer { display: none; }
 }
 
-.col-75 {
-   -ms-flex: 75%; /* IE10 */
-   flex: 75%;
+/* Main Content */
+.main {
+  max-width: 1600px;
+  margin: 0 auto;
+  padding: 2rem;
 }
 
-.col-25,
-.col-50,
-.col-75 {
-   padding: 0 16px;
+/* System Status Bar */
+.status-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
 }
 
-.container {
-   background-color: #f2f2f2;
-   padding: 5px 20px 15px 20px;
-   border: 1px solid lightgrey;
-   border-radius: 3px;
+#gpusystempage .status-bar {
+  margin-bottom: 2rem;
 }
 
-input[type=text] {
-   width: 80%;
-   margin-bottom: 5px;
-   padding: 6px;
-   border: 1px solid #ccc;
-   border-radius: 3px;
+.status-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 1.25rem;
+  transition: border-color 0.2s, box-shadow 0.2s;
 }
 
-label {
-   margin-bottom: 10px;
-   display: block;
+.status-card:hover {
+  border-color: var(--accent-blue);
+  box-shadow: var(--shadow-md);
 }
 
-.icon-container {
-   margin-bottom: 20px;
-   padding: 7px 0;
-   font-size: 24px;
+.status-card-label {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 0.5rem;
 }
 
-.btngreen {
-   background-color: #4CAF50;
-   color: white;
-   padding: 12px;
-   margin: 10px 0;
-   border: none;
-   width: 20%;
-   border-radius: 3px;
-   cursor: pointer;
-   font-size: 17px;
+.status-card-value {
+  font-size: 1.5rem;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  min-height: 2.25rem;
+  overflow-wrap: anywhere;
 }
 
-.btngreen:hover {
-   background-color: #45a049;
+.status-card-value.highlight {
+  color: var(--accent-cyan);
 }
 
-.btnred {
-   background-color: #FF0000;
-   color: white;
-   padding: 12px;
-   margin: 10px 0;
-   border: none;
-   width: 20%;
-   border-radius: 3px;
-   cursor: pointer;
-   font-size: 17px;
+/* Section Headers */
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 1.5rem;
 }
 
-.btnred:hover {
-   background-color: #800000;
+.section-title {
+  font-size: 1.25rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
 }
 
-.btnblue {
-   background-color: #000080;
-   color: white;
-   padding: 12px;
-   margin: 10px 0;
-   border: none;
-   width: 20%;
-   border-radius: 3px;
-   cursor: pointer;
-   font-size: 17px;
+.section-badge {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 100px;
+  font-family: var(--font-mono);
 }
 
-.btnblue:hover {
-   background-color: #191970;
+/* Service Cards */
+.services-grid {
+  display: grid;
+  gap: 1.5rem;
 }
 
-img {
-   width:176px;
-   height:144px;
-   background: no-repeat scroll 0 0;
+.service-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  transition: border-color 0.2s, box-shadow 0.2s, transform 0.2s;
 }
 
-@media (max-width: 800px) {
-   .row {
-       flex-direction: column-reverse;
-   }
-   .col-25 {
-       margin-bottom: 20px;
-   }
+.service-card:hover {
+  box-shadow: var(--shadow-lg);
+  transform: translateY(-2px);
 }
 
+.service-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.25rem 1.5rem;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.service-info {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.service-type-badge {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  padding: 0.35rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: rgba(88, 166, 255, 0.15);
+  color: var(--accent-blue);
+  white-space: nowrap;
+}
+
+.service-type-badge.repackage {
+  background: rgba(163, 113, 247, 0.15);
+  color: var(--accent-purple);
+}
+
+.service-name {
+  font-weight: 600;
+  font-size: 1.1rem;
+  overflow-wrap: anywhere;
+}
+
+/* state written by client.js: INGESTING / NO SIGNAL / INACTIVE ... */
+.service-state {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.service-body {
+  padding: 1.5rem;
+}
+
+.service-content {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.5rem;
+}
+
+@media (min-width: 900px) {
+  .service-content {
+    grid-template-columns: 280px 1fr;
+  }
+}
+
+.thumbnail-container {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.thumbnail-container img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: var(--bg-primary);
+}
+
+.thumbnail-placeholder {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  text-align: center;
+  padding: 1rem;
+}
+
+.thumbnail-placeholder-icon {
+  font-size: 2rem;
+  margin-bottom: 0.5rem;
+  opacity: 0.5;
+}
+
+.service-details-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.service-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.detail-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.detail-value {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.detail-value p,
+.status-card-value p,
+.service-state p {
+  margin: 0 0 0.35rem 0;
+}
+
+.service-actions {
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-color);
+}
+
+/* text colours set by client.js */
+.state-ok { color: var(--accent-green); }
+.state-info { color: var(--accent-blue); }
+.state-error { color: var(--accent-red); }
+.state-idle { color: var(--text-muted); }
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+  font-family: var(--font-sans);
+  font-size: 0.85rem;
+  font-weight: 500;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.btn-primary {
+  background: var(--accent-green);
+  color: var(--bg-primary);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #4cc764;
+  box-shadow: 0 0 12px rgba(63, 185, 80, 0.4);
+}
+
+.btn-danger {
+  background: var(--accent-red);
+  color: white;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #ff6b63;
+  box-shadow: 0 0 12px rgba(248, 81, 73, 0.4);
+}
+
+.btn-secondary {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-color: var(--border-color);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--border-color);
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--accent-red);
+}
+
+.btn-warning {
+  background: rgba(210, 153, 34, 0.15);
+  color: var(--accent-orange);
+  border-color: rgba(210, 153, 34, 0.3);
+}
+
+.btn-warning:hover:not(:disabled) {
+  background: rgba(210, 153, 34, 0.25);
+  box-shadow: 0 0 10px rgba(210, 153, 34, 0.25);
+}
+
+/* Forms */
+.form-page {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  margin-bottom: 2rem;
+  animation: slideIn 0.3s ease;
+}
+
+@keyframes slideIn {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.form-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1.5rem;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.form-title {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+.form-body,
+.form-body-inner {
+  display: grid;
+  gap: 2rem;
+}
+
+.form-body {
+  padding: 2rem;
+}
+
+.form-section {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 1.5rem;
+}
+
+.form-section-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin-bottom: 1.25rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--accent-cyan);
+}
+
+.form-section-title::before {
+  content: '';
+  width: 3px;
+  height: 1em;
+  background: var(--accent-cyan);
+  border-radius: 2px;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1.25rem;
+}
+
+.form-stack {
+  display: grid;
+  gap: 1rem;
+}
+
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.form-label {
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.form-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.form-input,
+.form-select {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem 1rem;
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  color: var(--text-primary);
+  transition: border-color 0.2s, box-shadow 0.2s;
+  min-width: 0;
+}
+
+.form-input:focus,
+.form-select:focus {
+  outline: none;
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 3px rgba(57, 212, 224, 0.15);
+}
+
+.form-input::placeholder {
+  color: var(--text-muted);
+}
+
+.input-row {
+  display: flex;
+  gap: 0.75rem;
+  align-items: stretch;
+}
+
+.input-row .form-input,
+.input-row .form-select:first-child {
+  flex: 1 1 auto;
+}
+
+.form-check {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.85rem;
+  color: var(--text-primary);
+  cursor: pointer;
+  padding: 0.75rem 0;
+}
+
+.form-check input[type=checkbox] {
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.abr-ladder {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.abr-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(140px, 2fr) minmax(140px, 2fr);
+  gap: 1rem;
+  align-items: center;
+}
+
+.abr-head {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.form-actions {
+  display: flex;
+  gap: 1rem;
+  justify-content: flex-end;
+  padding: 1.5rem;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border-color);
+}
+
+/* Empty State */
+.empty-state {
+  text-align: center;
+  padding: 4rem 2rem;
+  color: var(--text-muted);
+  background: var(--bg-card);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-lg);
+  margin-bottom: 1.5rem;
+}
+
+.empty-state-icon {
+  width: 64px;
+  height: 64px;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 1rem;
+  font-size: 2rem;
+  color: var(--accent-cyan);
+}
+
+.empty-state-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+
+@media (max-width: 720px) {
+  .main { padding: 1rem; }
+  .header { padding: 1rem; }
+  .nav { padding: 0 1rem; }
+  .form-body { padding: 1rem; }
+  .abr-row { grid-template-columns: 1fr; }
+  .service-header { flex-direction: column; align-items: flex-start; }
+}
 </style>
 </head>
 <body>
 
-<div class="topnav">
-  <p>Content Publishing Media Gateway</p>
-</div>
-
-<div class="control" id="cpusystempage">
-  <section class="cpustatusinfo">
-    <div class="container">
-      <table>
-        <thead>
-          <tr class="header">
-            <th>CPU Core Count<div>CPU Core Count</div></th>
-            <th>CPU Load<div>CPU Load</div></th>
-            <th>CPU Memory<div>CPU Memory</div></th>
-            <th>Used CPU Memory<div>Used CPU Memory</div></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>
-              <div id='cpucount'></div>
-            </td>
-            <td>
-              <div id='cpuload'></div>
-            </td>
-            <td>
-              <div id='totalmem'></div>
-            </td>
-            <td>
-              <div id='usedmem'></div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+<header class="header">
+  <div class="header-content">
+    <div class="logo">
+      <div class="logo-icon">F</div>
+      <div class="logo-text">Fillet <span>Media Gateway</span></div>
     </div>
-  </section>
-</div>
-
-
-<div class="control" id="gpusystempage">
-  <section class="gpustatusinfo">
-    <div class="container">
-      <table>
-        <thead>
-          <tr class="header">
-            <th>GPU Count<div>GPU Count</div></th>
-            <th>GPU Driver<div>GPU Driver</div></th>
-            <th>GPU Decode Load<div>GPU Decode Load</div></th>
-            <th>GPU Encode Load<div>GPU Encode Load</div></th>
-            <th>GPU CUDA Load<div>CUDA Load</div></th>
-          </tr>
-        </thead>
-        <tbody>
-            <td>
-              <div id='gpucount'></div>
-            </td>
-            <td>
-              <div id='gpudriver'></div>
-            </td>
-            <td>
-              <div id='gpudecodeload'></div>
-            </td>
-            <td>
-              <div id='gpuencodeload'></div>
-            </td>
-            <td>
-              <div id='gpucudaload'></div>
-            </td>
-        </tbody>
-      </table>
+    <div class="header-meta">
+      <div class="meta-item"><span class="status-dot"></span><span>Content Publishing</span></div>
     </div>
-  </section>
-</div>
-
-<div class="control" id="controlpage">
-  <section class="controls">
-    <div class="container">
-      <table>
-        <thead>
-          <tr class="header">
-            <th>Add Transcode Service<div>Add Transcode Service</div></th>
-            <th>Add Repackage Service<div>Add Repackage Service</div></th>
-<!--            <th>Backup Service Configs<div>Backup Service Configs</div></th>
-            <th>Restore Service Configs<div>Restore Service Configs</div></th>
--->
-<!--            <th>Download Logs<div>Download Logs</div></th>
--->
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>
-              <button id='transcode_button'>New Transcode Service</button>
-            </td>
-            <td>
-              <button id='repackage_button'>New Repackage Service</button>
-            </td>
-<!--
-            <td>
-              <button id='backup_button'>Backup Services</button>
-            </td>
-            <td>
-              <button id='reload_button'>Restore Services</button>
-            </td>
--->
-<!--
-            <td>
-              <button id='download_button'>Download Logs</button>
-            </td>
--->
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-</div>
-
-<div></div>
-
-
-
-<div></div>
-
-<div class="content" id="statuspage">
-<section class="anchortable">
-  <div class="container" id="controltable">
-    <script>
-      fetch('/api/v1/get_control_page',{method: 'GET'})
-      .then(response => {
-          if (response.ok) {
-              return response.text();
-          } else {
-              return Promise.reject('something went wrong!');
-          }
-      })
-      .then(data => {
-          document.getElementById("controltable").innerHTML = data;
-      })
-    </script>
   </div>
-</section>
-</div>
+</header>
 
-<div class="row" id="newrepackagesourcepage">
-  <div class="col-75">
-    <div class="container" id="repackagetable">
-            <script>
-            fetch('/api/v1/get_repackage_page',{method: 'GET'})
-            .then(response => {
-                if (response.ok) {
-                    return response.text();
-                } else {
-                    return Promise.reject('something went wrong!');
-                }
-            })
-            .then(data => {
-                document.getElementById("repackagetable").innerHTML = data;
-            })
-            </script>
-    </div>
-    <div class="container" id="repackagetable_data">
-      <div class="row">
-        <div class="col-50">
-          <h2>Packaging Options</h2>
-          <section class="configtable">
-            <table>
-              <thead>
-                <tr>
-                  <th><div>Config Option</div></th>
-                  <th><div>Config Information</div></th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    <label>Enable HLS Output (Transport Stream w/m3u8 Manifest)</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="repackage_enablehls" name="repackage_enablehls"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Enable DASH/fMP4 Output (MP4 w/MPD And m3u8 Manifest)</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="repackage_enabledash" name="repackage_enabledash"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Manifest Window Size (segments)</label>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="repackage_windowsize" name="repackage_windowsize" placeholder="20"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Target Segment Size (seconds)</label>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="repackage_segmentsize" name="repackage_segmentsize" placeholder="2"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Enable SCTE35 Passthrough (HLS Only)</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="repackage_enablescte35" name="repackage_enablescte35"/>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </section>
-        </div>
-      </div>
-      <div class="row">
-        <div class="col-50">
-          <h2>Video Sources</h2>
-          <section class="configtable">
-            <table>
-              <thead>
-                <tr>
-                  <th><div>Video Source Description</div></th>
-                  <th><div>IP:PORT Information</div></th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    <label>Video Profile 1 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video1" name="repackage_source_video1" placeholder="239.192.10.10:6001"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 2 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video2" name="repackage_source_video2" placeholder="239.192.10.10:6002"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 3 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video3" name="repackage_source_video3" placeholder="239.192.10.10:6003"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 4 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video4" name="repackage_source_video4" placeholder="239.192.10.10:6004"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 5 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video5" name="repackage_source_video5" placeholder="239.192.10.10:6005"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 6 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video6" name="repackage_source_video6" placeholder="239.192.10.10:6006"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 7 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video7" name="repackage_source_video7" placeholder="239.192.10.10:6007"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Video Profile 8 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_video8" name="repackage_source_video8" placeholder="239.192.10.10:6008"/>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </section>
-        </div>
-      </div>
-      <div class="row">
-        <div class="col-50">
-          <h2>Audio Sources</h2>
-          <section class="configtable">
-            <table>
-              <thead>
-                <tr>
-                  <th><div>Audio Source Description</div></th>
-                  <th><div>IP:PORT Information</div></th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    <label>Audio Profile 1 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_audio1" name="repackage_source_audio1" placeholder="239.192.10.10:6001"/>
-                  </td>
-                </tr>
-                <tr>
-                  <td>
-                    <label>Audio Profile 2 IP Source</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_source_audio2" name="repackage_source_audio1" placeholder="239.192.10.10:6002"/>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </section>
-        </div>
-      </div>
-      <div class="row">
-        <div class="col-50">
-          <h2>CDN Options</h2>
-          <section class="configtable">
-            <table>
-              <thead>
-                <tr>
-                  <th><div>Config Option</div></th>
-                  <th><div>Config Information</div></th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    <label>Manifest Directory (location on the server)</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_manifestdirectory" name="repackage_manifestdirectory" placeholder="/var/www/html/hls"/>
-                  </td>
-                </tr>
+<nav class="nav" id="controlpage">
+  <div class="nav-content">
+    <button class="nav-btn active" type="button">Services</button>
+    <div class="nav-spacer"></div>
+    <button class="nav-btn nav-btn-new" id="transcode_button" type="button">+ New Transcode Service</button>
+    <button class="nav-btn nav-btn-new" id="repackage_button" type="button">+ New Repackage Service</button>
+  </div>
+</nav>
 
-                <tr>
-                  <td>
-                    <label>HLS Manifest Filename (TS)</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_hlsmanifest" name="repackage_hlsmanifest" placeholder="master.m3u8"/>
-                  </td>
-                </tr>
+<main class="main">
 
-                <tr>
-                  <td>
-                    <label>HLS Manifest Filename (Fragmented MP4)</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_fmp4manifest" name="repackage_fmp4manifest" placeholder="fmp4.m3u8"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>DASH Manifest Filename</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_dashmanifest" name="repackage_dashmanifest" placeholder="master.mpd"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>CDN Publishing Point (leave blank if none)</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_publishpoint1" name="repackage_publishpoint1" placeholder="http://www.mycdn.com/publishname">
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>CDN Username</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_cdnusername1" name="repackage_cdnusername1" placeholder="cdnuser">
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>CDN Password</label>
-                  </td>
-                  <td>
-                    <input type="text" id="repackage_cdnpassword1" name="repackage_cdnpassword1" placeholder="password">
-                  </td>
-                </tr>
-
-              </tbody>
-            </table>
-          </section>
-        </div>
-      </div>
-    </div>
-    <button id='submit_button_repackage' class="btngreen">Submit New Source</button>
-    <button id='abort_button_repackage' class="btnred">Abort</button>
+<div id="cpusystempage">
+  <div class="status-bar">
+    <div class="status-card"><div class="status-card-label">CPU Core Count</div><div class="status-card-value" id="cpucount"></div></div>
+    <div class="status-card"><div class="status-card-label">CPU Load</div><div class="status-card-value highlight" id="cpuload"></div></div>
+    <div class="status-card"><div class="status-card-label">CPU Memory</div><div class="status-card-value" id="totalmem"></div></div>
+    <div class="status-card"><div class="status-card-label">Used CPU Memory</div><div class="status-card-value" id="usedmem"></div></div>
   </div>
 </div>
 
-<div class="row" id="newtranscodesourcepage">
-  <div class="col-75">
-    <div class="container">
-        <div class="row">
-          <div class="col-50">
-            <h2>Add A New Contribution Source For Transcoding</h2>
-
-            <section class="configtable">
-              <table>
-              <thead>
-                <tr>
-                  <th><div> </div></th>
-                  <th><div>Source Information </div></th>
-                  <th><div>Network Interface</div></th>
-                </tr>
-              </thead>
-
-              <tbody>
-                <tr>
-                  <td>
-                    <label>Channel Name</label>
-                  </td>
-                  <td>
-                    <input type="text" id="sourcename" name="sourcename" placeholder="XYZ Sports Network"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Primary UDP Source IP:PORT</label>
-                  </td>
-                  <td>
-                    <input type="text" id="ipaddr_primary" name="ipaddress_primary" placeholder="239.192.10.10:6000"/>
-                  </td>
-
-                  <td>
-                    <select id="inputinterface1">
-                      <script>
-                        fetch('/api/v1/get_interfaces',{method: 'GET'})
-                            .then(response => {
-                            if (response.ok) {
-                                return response.json()
-                            } else {
-                                return Promise.reject('something went wrong!')
-                            }
-                        })
-                        .then(data => {
-                            console.log('data is', data);
-
-                            var parsedJSON = JSON.parse(JSON.stringify(data));
-                            select = document.getElementById('inputinterface1');
-                            for (var prop in parsedJSON) {
-                                if (parsedJSON.hasOwnProperty(prop)) {
-                                    console.log("prop: " + prop);
-                                    var opt = document.createElement('option');
-                                    opt.value = prop;
-                                    opt.innerHTML = prop;
-                                    select.appendChild(opt);
-                                }
-                            }
-                        })
-                      </script>
-                    </select>
-                  </td>
-                  <td>
-                    <select id="inputstream1" style="visibility:hidden">
-                      <script>
-                        fetch('/api/v1/get_scan_data',{method: 'GET'})
-                            .then(response => {
-                            if (response.ok) {
-                                return response.text();
-                            } else {
-                                return Promise.reject('something went wrong!');
-                            }
-                        })
-                        .then(data => {
-                            console.log('data is', data);
-
-                            var parsedJSON = JSON.parse(data);
-                            console.log('parsed: ', parsedJSON.sources.length);
-                            select = document.getElementById('inputstream1');
-
-                            var s;
-                            for (s = 0; s < parsedJSON.sources.length; s++) {
-                                console.log("prop: " + parsedJSON.sources[s]);
-                                var opt = document.createElement('option');
-                                opt.value = parsedJSON.sources[s];
-                                opt.innerHTML = parsedJSON.sources[s];
-                                select.appendChild(opt);
-                            }
-                        })
-                      </script>
-                    </select>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Backup UDP Source IP:PORT (Optional)</label>
-                  </td>
-                  <td>
-                    <input type="text" id="ipaddr_backup" name="ipaddress_backup" placeholder="239.192.10.10:7000">
-                  </td>
-                  <td>
-                    <select id="inputinterface2">
-                      <script>
-                        fetch('/api/v1/get_interfaces',{method: 'GET'})
-                            .then(response => {
-                            if (response.ok) {
-                                return response.json()
-                            } else {
-                                return Promise.reject('something went wrong!')
-                            }
-                        })
-                        .then(data => {
-                            console.log('data is', data);
-
-                            var parsedJSON = JSON.parse(JSON.stringify(data));
-                            select = document.getElementById('inputinterface2');
-                            for (var prop in parsedJSON) {
-                                if (parsedJSON.hasOwnProperty(prop)) {
-                                    console.log("prop: " + prop);
-                                    var opt = document.createElement('option');
-                                    opt.value = prop;
-                                    opt.innerHTML = prop;
-                                    select.appendChild(opt);
-                                }
-                            }
-                        })
-                      </script>
-                    </select>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-            </section>
-
-            <button id='scan_button_transcode' class="btnblue">Scan Sources</button>
-
-            <div>
-              <h2>Additional Configuration Options</h2>
-            </div>
-
-            <section class="configtable">
-            <table>
-              <thead>
-              <tr>
-                <th><div> </div></th>
-                <th><div>Selection</div></th>
-              </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    <label>Enable HLS Output (Transport Stream w/m3u8 Manifest)</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="enablehls" name="enablehls"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Enable DASH/fMP4 Output (MP4 w/MPD And m3u8 Manifest)</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="enabledash" name="enabledash"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Manifest Window Size (segments)</label>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="windowsize" name="windowsize" placeholder="20"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Segment Size (seconds)</label>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="segmentsize" name="segmentsize" placeholder="2"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Enable SCTE35 Passthrough (HLS Only)</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="enablescte35" name="enablescte35"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Select Your Video Codec</label>
-                  </td>
-                  <td>
-                    <select id="videocodec">
-                      <option value="h264">H.264</option>
-                      <option value="hevc">HEVC</option>
-                    </select>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Select Your Video Quality (Higher Consumes More CPU)</label>
-                  </td>
-                  <td>
-                    <select id="videoquality">
-                      <option value="0">BASIC</option>
-                      <option value="1">STREAMING</option>
-                      <option value="2">BROADCAST</option>
-                      <option value="3">PROFESSIONAL</option>
-                    </select>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Select Your GPU</label>
-                  </td>
-                  <td>
-                    <select id="gpuselect">
-                      <option value="-1">Default</option>
-                      <option value="0">0</option>
-                      <option value="1">1</option>
-                      <option value="2">2</option>
-                      <option value="3">3</option>
-                    </select>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Maximum Audio Sources</label>
-                  </td>
-                  <td>
-                    <select id="audiosources">
-                      <option value="1">1 audio stream</option>
-                      <option value="2">2 audio streams</option>
-                    </select>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Autoconvert To Stereo</label>
-                  </td>
-                  <td>
-                    <input type="checkbox" checked="checked" id="enablestereo" name="enablestereo"/>
-                  </td>
-                </tr>
-
-                <tr>
-                  <td>
-                    <label>Please Select Audio Bitrate (AAC output)</label>
-                  </td>
-                  <td>
-                    <select id="audiobitrate">
-                      <option value="64">64kbps</option>
-                      <option value="96">96kbps</option>
-                      <option value="128">128kbps</option>
-                      <option value="192">192kbps</option>
-                      <option value="256">256kbps</option>
-                    </select>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-            </section>
-
-            <div>
-            <h2>Adaptive Video Bitrate/Resolution (ABR) Output Ladder</h2>
-            <h2>(Please Select At Least One)</h2>
-            </div>
-            <section class="configtable">
-            <table>
-              <thead>
-              <tr>
-                <th>ABR Stream<div>ABR Stream</div></th>
-                <th>Resolution<div>Resolution</div></th>
-                <th>Video Bitrate (kbps)<div>Video Bitrate (kbps)</div></th>
-              </tr>
-              </thead>
-              <tbody>
-                <tr id="abroutputs1">
-                  <td>
-                    <label>
-                      <input id="outputenabled1" type="checkbox" checkbox="unchecked" name="output1"/> Output 1
-                    </label>
-                  </td>
-                  <td>
-                    <select id="outputresolution1">
-                      <option value="176x144">176x144</option>
-                      <option value="320x240">320x240</option>
-                      <option value="480x320">480x320</option>
-                      <option value="640x360">640x360</option>
-                      <option value="640x480">640x480</option>
-                      <option value="960x540">960x540</option>
-                      <option value="1280x720">1280x720</option>
-                      <option value="1440x1080">1440x1080</option>
-                      <option value="1920x1080">1920x1080</option>
-                    </select>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="video_bitrate1" name="video_bitrate1" placeholder="500"/>
-                  </td>
-                <tr>
-
-                <tr id="abroutputs2">
-                  <td>
-                    <label>
-                      <input id="outputenabled2" type="checkbox" checkbox="unchecked" name="output2"/> Output 2
-                    </label>
-                  </td>
-                  <td>
-                    <select id="outputresolution2">
-                      <option value="176x144">176x144</option>
-                      <option value="320x240">320x240</option>
-                      <option value="480x320">480x320</option>
-                      <option value="640x360">640x360</option>
-                      <option value="640x480">640x480</option>
-                      <option value="960x540">960x540</option>
-                      <option value="1280x720">1280x720</option>
-                      <option value="1440x1080">1440x1080</option>
-                      <option value="1920x1080">1920x1080</option>
-                    </select>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="video_bitrate2" name="video_bitrate2" placeholder="1500"/>
-                  </td>
-                <tr>
-
-                <tr id="abroutputs3">
-                  <td>
-                    <label>
-                      <input id="outputenabled3" type="checkbox" checkbox="unchecked" name="output3"/> Output 3
-                    </label>
-                  </td>
-                  <td>
-                    <select id="outputresolution3">
-                      <option value="176x144">176x144</option>
-                      <option value="320x240">320x240</option>
-                      <option value="480x320">480x320</option>
-                      <option value="640x360">640x360</option>
-                      <option value="640x480">640x480</option>
-                      <option value="960x540">960x540</option>
-                      <option value="1280x720">1280x720</option>
-                      <option value="1440x1080">1440x1080</option>
-                      <option value="1920x1080">1920x1080</option>
-                    </select>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="video_bitrate3" name="video_bitrate3" placeholder="3000"/>
-                  </td>
-                <tr>
-
-                <tr id="abroutputs4">
-                  <td>
-                    <label>
-                      <input id="outputenabled4" type="checkbox" checkbox="unchecked" name="output2"/> Output 4
-                    </label>
-                  </td>
-                  <td>
-                    <select id="outputresolution4">
-                      <option value="176x144">176x144</option>
-                      <option value="320x240">320x240</option>
-                      <option value="480x320">480x320</option>
-                      <option value="640x360">640x360</option>
-                      <option value="640x480">640x480</option>
-                      <option value="960x540">960x540</option>
-                      <option value="1280x720">1280x720</option>
-                      <option value="1440x1080">1440x1080</option>
-                      <option value="1920x1080">1920x1080</option>
-                    </select>
-                  </td>
-                  <td>
-                    <input type="text" style="width:20%" id="video_bitrate4" name="video_bitrate4" placeholder="5000"/>
-                  </td>
-                <tr>
-
-              </tbody>
-            </table>
-            </section>
-
-            <div>
-              <h2>Status Monitoring</h2>
-              <section class="configtable">
-                <table>
-                  <thead>
-                    <tr>
-                      <th><div></div></th>
-                      <th><div>Server</div></th>
-                    </tr>
-                  </thead>
-
-                  <tbody>
-                    <tr>
-                      <td>
-                        <label>Remote Management Server IP</label>
-                      </td>
-                      <td>
-                        <input type="text" id="managementserverip" name="managementserverip" placeholder="http://192.168.100.1/status"/>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </section>
-            </div>
-
-            <div>
-            <h2>CDN Publishing</h2>
-            <section class="configtable">
-              <table>
-                <thead>
-                  <tr>
-                    <th><div> </div></th>
-                    <th><div>Remote Server </div></th>
-                  </tr>
-                </thead>
-
-                <tbody>
-                  <tr>
-                    <td>
-                      <label>Manifest Directory (location on the server)</label>
-                    </td>
-                    <td>
-                      <input type="text" id="manifestdirectory" name="manifestdirectory" placeholder="/var/www/html/hls"/>
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td>
-                      <label>HLS Manifest Filename (TS)</label>
-                    </td>
-                    <td>
-                      <input type="text" id="hlsmanifest" name="hlsmanifest" placeholder="master.m3u8"/>
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td>
-                      <label>HLS Manifest Filename (Fragmented MP4)</label>
-                    </td>
-                    <td>
-                      <input type="text" id="fmp4manifest" name="fmp4manifest" placeholder="fmp4.m3u8"/>
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td>
-                      <label>DASH Manifest Filename</label>
-                    </td>
-                    <td>
-                      <input type="text" id="dashmanifest" name="dashmanifest" placeholder="master.mpd"/>
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td>
-                      <label>CDN Publishing Point (leave blank if none)</label>
-                    </td>
-                    <td>
-                      <input type="text" id="publishpoint1" name="publishpoint1" placeholder="http://www.mycdn.com/publishname">
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td>
-                      <label>CDN Username</label>
-                    </td>
-                    <td>
-                      <input type="text" id="cdnusername1" name="cdnusername1" placeholder="cdnuser">
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td>
-                      <label>CDN Password</label>
-                    </td>
-                    <td>
-                      <input type="text" id="cdnpassword1" name="cdnpassword1" placeholder="password">
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </section>
-          </div>
-        </div>
-        </div>
-        <button id='submit_button_transcode' class="btngreen">Submit New Source</button>
-        <button id='abort_button_transcode' class="btnred">Abort</button>
-    </div>
+<div id="gpusystempage">
+  <div class="status-bar">
+    <div class="status-card"><div class="status-card-label">GPU Count</div><div class="status-card-value" id="gpucount"></div></div>
+    <div class="status-card"><div class="status-card-label">GPU Driver</div><div class="status-card-value" id="gpudriver"></div></div>
+    <div class="status-card"><div class="status-card-label">GPU Decode Load</div><div class="status-card-value" id="gpudecodeload"></div></div>
+    <div class="status-card"><div class="status-card-label">GPU Encode Load</div><div class="status-card-value" id="gpuencodeload"></div></div>
+    <div class="status-card"><div class="status-card-label">GPU CUDA Load</div><div class="status-card-value" id="gpucudaload"></div></div>
+  </div>
 </div>
 
-</body>
+<div id="statuspage">
+  <div id="controltable"><div class="empty-state">Loading services...</div></div>
+</div>
+
+<div class="form-page" id="newrepackagesourcepage">
+<div class="form-header">
+  <div class="form-title">New Repackage Service</div>
+</div>
+<div class="form-body">
+<div id="repackagetable"></div>
+<div id="repackagetable_data" class="form-body-inner">
+<div class="form-section">
+<div class="form-section-title">Packaging Options</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="repackage_enablehls" name="repackage_enablehls"/><span>Enable HLS Output (Transport Stream w/m3u8 Manifest)</span></label>
+</div>
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="repackage_enabledash" name="repackage_enabledash"/><span>Enable DASH/fMP4 Output (MP4 w/MPD And m3u8 Manifest)</span></label>
+</div>
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="repackage_enablescte35" name="repackage_enablescte35"/><span>Enable SCTE35 Passthrough (HLS Only)</span></label>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_windowsize">Manifest Window Size (segments)</label>
+  <input class="form-input" type="text" id="repackage_windowsize" name="repackage_windowsize" placeholder="20"/>
+  <span class="form-hint">1 to 29 segments</span>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_segmentsize">Target Segment Size (seconds)</label>
+  <input class="form-input" type="text" id="repackage_segmentsize" name="repackage_segmentsize" placeholder="2"/>
+  <span class="form-hint">2 to 5 seconds</span>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">Video Sources</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video1">Video Profile 1 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video1" name="repackage_source_video1" placeholder="239.192.10.10:6001"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video2">Video Profile 2 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video2" name="repackage_source_video2" placeholder="239.192.10.10:6002"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video3">Video Profile 3 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video3" name="repackage_source_video3" placeholder="239.192.10.10:6003"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video4">Video Profile 4 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video4" name="repackage_source_video4" placeholder="239.192.10.10:6004"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video5">Video Profile 5 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video5" name="repackage_source_video5" placeholder="239.192.10.10:6005"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video6">Video Profile 6 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video6" name="repackage_source_video6" placeholder="239.192.10.10:6006"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video7">Video Profile 7 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video7" name="repackage_source_video7" placeholder="239.192.10.10:6007"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_video8">Video Profile 8 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_video8" name="repackage_source_video8" placeholder="239.192.10.10:6008"/>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">Audio Sources</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-label" for="repackage_source_audio1">Audio Profile 1 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_audio1" name="repackage_source_audio1" placeholder="239.192.10.10:6001"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_source_audio2">Audio Profile 2 IP Source</label>
+  <input class="form-input" type="text" id="repackage_source_audio2" name="repackage_source_audio2" placeholder="239.192.10.10:6002"/>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">CDN Options</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-label" for="repackage_manifestdirectory">Manifest Directory (location on the server)</label>
+  <input class="form-input" type="text" id="repackage_manifestdirectory" name="repackage_manifestdirectory" placeholder="/var/www/html/hls"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_hlsmanifest">HLS Manifest Filename (TS)</label>
+  <input class="form-input" type="text" id="repackage_hlsmanifest" name="repackage_hlsmanifest" placeholder="master.m3u8"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_fmp4manifest">HLS Manifest Filename (Fragmented MP4)</label>
+  <input class="form-input" type="text" id="repackage_fmp4manifest" name="repackage_fmp4manifest" placeholder="fmp4.m3u8"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_dashmanifest">DASH Manifest Filename</label>
+  <input class="form-input" type="text" id="repackage_dashmanifest" name="repackage_dashmanifest" placeholder="master.mpd"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_publishpoint1">CDN Publishing Point (leave blank if none)</label>
+  <input class="form-input" type="text" id="repackage_publishpoint1" name="repackage_publishpoint1" placeholder="http://www.mycdn.com/publishname"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_cdnusername1">CDN Username</label>
+  <input class="form-input" type="text" id="repackage_cdnusername1" name="repackage_cdnusername1" placeholder="cdnuser"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="repackage_cdnpassword1">CDN Password</label>
+  <input class="form-input" type="text" id="repackage_cdnpassword1" name="repackage_cdnpassword1" placeholder="password"/>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="form-actions">
+  <button id="abort_button_repackage" class="btn btn-secondary">Abort</button>
+  <button id="submit_button_repackage" class="btn btn-primary">Submit New Source</button>
+</div>
+</div>
+
+<div class="form-page" id="newtranscodesourcepage">
+<div class="form-header">
+  <div class="form-title">New Transcode Service</div>
+</div>
+<div class="form-body">
+<div class="form-section">
+<div class="form-section-title">Add A New Contribution Source For Transcoding</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-label" for="sourcename">Channel Name</label>
+  <input class="form-input" type="text" id="sourcename" name="sourcename" placeholder="XYZ Sports Network"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="ipaddr_primary">Primary UDP Source IP:PORT</label>
+  <div class="input-row">
+    <input class="form-input" type="text" id="ipaddr_primary" name="ipaddress_primary" placeholder="239.192.10.10:6000"/>
+    <select class="form-select" id="inputinterface1"></select>
+  </div>
+</div>
+<div class="form-group">
+  <label class="form-label" for="inputstream1">Program</label>
+  <div class="input-row">
+    <select class="form-select" id="inputstream1" style="visibility:hidden"></select>
+    <button id="scan_button_transcode" class="btn btn-secondary" type="button">Scan Sources</button>
+  </div>
+  <span class="form-hint">Scan the primary source to list its programs</span>
+</div>
+<div class="form-group">
+  <label class="form-label" for="ipaddr_backup">Backup UDP Source IP:PORT (Optional)</label>
+  <div class="input-row">
+    <input class="form-input" type="text" id="ipaddr_backup" name="ipaddress_backup" placeholder="239.192.10.10:7000"/>
+    <select class="form-select" id="inputinterface2"></select>
+  </div>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">Additional Configuration Options</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="enablehls" name="enablehls"/><span>Enable HLS Output (Transport Stream w/m3u8 Manifest)</span></label>
+  <span class="form-hint">Not available with HEVC</span>
+</div>
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="enabledash" name="enabledash"/><span>Enable DASH/fMP4 Output (MP4 w/MPD And m3u8 Manifest)</span></label>
+</div>
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="enablescte35" name="enablescte35"/><span>Enable SCTE35 Passthrough (HLS Only)</span></label>
+</div>
+<div class="form-group">
+  <label class="form-check"><input type="checkbox" checked id="enablestereo" name="enablestereo"/><span>Autoconvert To Stereo</span></label>
+</div>
+<div class="form-group">
+  <label class="form-label" for="windowsize">Manifest Window Size (segments)</label>
+  <input class="form-input" type="text" id="windowsize" name="windowsize" placeholder="20"/>
+  <span class="form-hint">1 to 29 segments</span>
+</div>
+<div class="form-group">
+  <label class="form-label" for="segmentsize">Segment Size (seconds)</label>
+  <input class="form-input" type="text" id="segmentsize" name="segmentsize" placeholder="2"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="videocodec">Select Your Video Codec</label>
+  <select class="form-select" id="videocodec">
+    <option value="h264">H.264</option>
+    <option value="hevc">HEVC</option>
+  </select>
+</div>
+<div class="form-group">
+  <label class="form-label" for="videoquality">Select Your Video Quality (Higher Consumes More CPU)</label>
+  <select class="form-select" id="videoquality">
+    <option value="0">BASIC</option>
+    <option value="1">STREAMING</option>
+    <option value="2">BROADCAST</option>
+    <option value="3">PROFESSIONAL</option>
+  </select>
+</div>
+<div class="form-group">
+  <label class="form-label" for="gpuselect">Select Your GPU</label>
+  <select class="form-select" id="gpuselect">
+    <option value="-1">Default</option>
+    <option value="0">0</option>
+    <option value="1">1</option>
+    <option value="2">2</option>
+    <option value="3">3</option>
+  </select>
+</div>
+<div class="form-group">
+  <label class="form-label" for="audiosources">Maximum Audio Sources</label>
+  <select class="form-select" id="audiosources">
+    <option value="1">1 audio stream</option>
+    <option value="2">2 audio streams</option>
+  </select>
+</div>
+<div class="form-group">
+  <label class="form-label" for="audiobitrate">Please Select Audio Bitrate (AAC output)</label>
+  <select class="form-select" id="audiobitrate">
+    <option value="64">64kbps</option>
+    <option value="96">96kbps</option>
+    <option value="128">128kbps</option>
+    <option value="192">192kbps</option>
+    <option value="256">256kbps</option>
+  </select>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">Adaptive Video Bitrate/Resolution (ABR) Output Ladder - Select At Least One</div>
+<div class="form-stack">
+<div class="abr-ladder">
+<div class="abr-row abr-head"><span>Output</span><span>Resolution</span><span>Video Bitrate (kbps)</span></div>
+<div class="abr-row" id="abroutputs1">
+  <label class="form-check"><input id="outputenabled1" type="checkbox" checked name="output1"/><span>Output 1</span></label>
+  <select class="form-select" id="outputresolution1">
+    <option value="176x144">176x144</option>
+    <option value="320x240">320x240</option>
+    <option value="480x320">480x320</option>
+    <option value="640x360" selected>640x360</option>
+    <option value="640x480">640x480</option>
+    <option value="960x540">960x540</option>
+    <option value="1280x720">1280x720</option>
+    <option value="1440x1080">1440x1080</option>
+    <option value="1920x1080">1920x1080</option>
+  </select>
+  <input class="form-input" type="text" id="video_bitrate1" name="video_bitrate1" placeholder="500"/>
+</div>
+<div class="abr-row" id="abroutputs2">
+  <label class="form-check"><input id="outputenabled2" type="checkbox" name="output2"/><span>Output 2</span></label>
+  <select class="form-select" id="outputresolution2">
+    <option value="176x144">176x144</option>
+    <option value="320x240">320x240</option>
+    <option value="480x320">480x320</option>
+    <option value="640x360">640x360</option>
+    <option value="640x480">640x480</option>
+    <option value="960x540" selected>960x540</option>
+    <option value="1280x720">1280x720</option>
+    <option value="1440x1080">1440x1080</option>
+    <option value="1920x1080">1920x1080</option>
+  </select>
+  <input class="form-input" type="text" id="video_bitrate2" name="video_bitrate2" placeholder="1500"/>
+</div>
+<div class="abr-row" id="abroutputs3">
+  <label class="form-check"><input id="outputenabled3" type="checkbox" name="output3"/><span>Output 3</span></label>
+  <select class="form-select" id="outputresolution3">
+    <option value="176x144">176x144</option>
+    <option value="320x240">320x240</option>
+    <option value="480x320">480x320</option>
+    <option value="640x360">640x360</option>
+    <option value="640x480">640x480</option>
+    <option value="960x540">960x540</option>
+    <option value="1280x720" selected>1280x720</option>
+    <option value="1440x1080">1440x1080</option>
+    <option value="1920x1080">1920x1080</option>
+  </select>
+  <input class="form-input" type="text" id="video_bitrate3" name="video_bitrate3" placeholder="3000"/>
+</div>
+<div class="abr-row" id="abroutputs4">
+  <label class="form-check"><input id="outputenabled4" type="checkbox" name="output4"/><span>Output 4</span></label>
+  <select class="form-select" id="outputresolution4">
+    <option value="176x144">176x144</option>
+    <option value="320x240">320x240</option>
+    <option value="480x320">480x320</option>
+    <option value="640x360">640x360</option>
+    <option value="640x480">640x480</option>
+    <option value="960x540">960x540</option>
+    <option value="1280x720">1280x720</option>
+    <option value="1440x1080">1440x1080</option>
+    <option value="1920x1080" selected>1920x1080</option>
+  </select>
+  <input class="form-input" type="text" id="video_bitrate4" name="video_bitrate4" placeholder="5000"/>
+</div>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">Status Monitoring</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-label" for="managementserverip">Remote Management Server IP</label>
+  <input class="form-input" type="text" id="managementserverip" name="managementserverip" placeholder="http://192.168.100.1/status"/>
+</div>
+</div>
+</div>
+<div class="form-section">
+<div class="form-section-title">CDN Publishing</div>
+<div class="form-grid">
+<div class="form-group">
+  <label class="form-label" for="manifestdirectory">Manifest Directory (location on the server)</label>
+  <input class="form-input" type="text" id="manifestdirectory" name="manifestdirectory" placeholder="/var/www/html/hls"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="hlsmanifest">HLS Manifest Filename (TS)</label>
+  <input class="form-input" type="text" id="hlsmanifest" name="hlsmanifest" placeholder="master.m3u8"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="fmp4manifest">HLS Manifest Filename (Fragmented MP4)</label>
+  <input class="form-input" type="text" id="fmp4manifest" name="fmp4manifest" placeholder="fmp4.m3u8"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="dashmanifest">DASH Manifest Filename</label>
+  <input class="form-input" type="text" id="dashmanifest" name="dashmanifest" placeholder="master.mpd"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="publishpoint1">CDN Publishing Point (leave blank if none)</label>
+  <input class="form-input" type="text" id="publishpoint1" name="publishpoint1" placeholder="http://www.mycdn.com/publishname"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="cdnusername1">CDN Username</label>
+  <input class="form-input" type="text" id="cdnusername1" name="cdnusername1" placeholder="cdnuser"/>
+</div>
+<div class="form-group">
+  <label class="form-label" for="cdnpassword1">CDN Password</label>
+  <input class="form-input" type="text" id="cdnpassword1" name="cdnpassword1" placeholder="password"/>
+</div>
+</div>
+</div>
+</div>
+<div class="form-actions">
+  <button id="abort_button_transcode" class="btn btn-secondary">Abort</button>
+  <button id="submit_button_transcode" class="btn btn-primary">Submit New Source</button>
+</div>
+</div>
+
+</main>
+
+<script>
+function load_fragment(url, elementid) {
+    fetch(url, {method: 'GET'})
+        .then(response => response.ok ? response.text() : Promise.reject('unable to load ' + url))
+        .then(data => { document.getElementById(elementid).innerHTML = data; })
+        .catch(error => console.log(error));
+}
+
+function load_interfaces(elementids) {
+    fetch('/api/v1/get_interfaces', {method: 'GET'})
+        .then(response => response.ok ? response.json() : Promise.reject('unable to load the network interfaces'))
+        .then(data => {
+            elementids.forEach(elementid => {
+                var select = document.getElementById(elementid);
+                Object.keys(data).forEach(name => {
+                    var opt = document.createElement('option');
+                    opt.value = name;
+                    opt.textContent = name;
+                    select.appendChild(opt);
+                });
+            });
+        })
+        .catch(error => console.log(error));
+}
+
+load_fragment('/api/v1/get_control_page', 'controltable');
+load_fragment('/api/v1/get_repackage_page', 'repackagetable');
+load_interfaces(['inputinterface1', 'inputinterface2']);
+</script>
 <script src="client.js"></script>
+</body>
 </html>

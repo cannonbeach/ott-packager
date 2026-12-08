@@ -34,19 +34,20 @@
 #include <sys/time.h>
 #include <math.h>
 #include <syslog.h>
+#include <stdatomic.h>
 #include "transaudio.h"
 #include "esignal.h"
 
 #if defined(ENABLE_TRANSCODE)
 
-#include "../cbffmpeg/libavcodec/avcodec.h"
-#include "../cbffmpeg/libswscale/swscale.h"
-#include "../cbffmpeg/libavutil/pixfmt.h"
-#include "../cbffmpeg/libavutil/log.h"
-#include "../cbffmpeg/libavformat/avformat.h"
-#include "../cbffmpeg/libswresample/swresample.h"
-#include "../cbffmpeg/libavutil/opt.h"
-#include "../cbffmpeg/libavutil/channel_layout.h"
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <libavutil/pixfmt.h>
+#include <libavutil/log.h>
+#include <libavformat/avformat.h>
+#include <libswresample/swresample.h>
+#include <libavutil/opt.h>
+#include <libavutil/channel_layout.h>
 #include "aacenc_lib.h"
 
 typedef struct _startup_buffer_struct_ {
@@ -54,9 +55,11 @@ typedef struct _startup_buffer_struct_ {
     int               instance;
 } startup_buffer_struct;
 
-static volatile int audio_decode_thread_running = 0;
-static volatile int audio_monitor_thread_running = 0;
-static volatile int audio_encode_thread_running = 0;
+// shared between threads - atomic rather than volatile (volatile is not a
+// synchronization primitive and makes the flag reads a data race)
+static atomic_int audio_decode_thread_running = 0;
+static atomic_int audio_monitor_thread_running = 0;
+static atomic_int audio_encode_thread_running = 0;
 static pthread_t audio_decode_thread_id[MAX_AUDIO_SOURCES];
 static pthread_t audio_monitor_thread_id[MAX_AUDIO_SOURCES];
 static pthread_t audio_encode_thread_id[MAX_AUDIO_SOURCES];
@@ -98,7 +101,11 @@ void *audio_encode_thread(void *context)
     int source_size;
     int64_t encoded_frame_count = 0;
     int output_size;
-#define MAX_SOURCE_BUFFER_SIZE 65535
+    int encoder_channels = 0;
+    int encoder_sample_rate = 0;
+// one decoded frame (<= 65535 bytes, enforced by the decoder) plus the
+// unencoded remainder (< one aac frame) has to fit
+#define MAX_SOURCE_BUFFER_SIZE (256*1024)
 #define MAX_OUTPUT_BUFFER_SIZE 65535
 
     free(startup);
@@ -108,6 +115,11 @@ void *audio_encode_thread(void *context)
 
     source_buffer = (uint8_t*)malloc(MAX_SOURCE_BUFFER_SIZE);
     output_buffer = (uint8_t*)malloc(MAX_OUTPUT_BUFFER_SIZE);
+    if (!source_buffer || !output_buffer) {
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (Audio Encoder) - Restarting Service");
+        _Exit(0);
+    }
+    memset(&output_args, 0, sizeof(output_args));
     while (audio_encode_thread_running) {
         msg = (dataqueue_message_struct*)dataqueue_take_back(core->encodeaudio[audio_stream]->input_queue);
         while (!msg && audio_encode_thread_running) {
@@ -140,12 +152,38 @@ void *audio_encode_thread(void *context)
             first_pts = msg->first_pts;
         }
 
+        if (audio_encoder_ready &&
+            (output_channels != encoder_channels || sample_rate != encoder_sample_rate)) {
+            // the source changed (e.g. stereo -> 5.1 or 48k -> 44.1k) - the encoder was
+            // configured once and then fed audio with a different layout/rate
+            fprintf(stderr,"audio_encode_thread: input changed (channels %d->%d, sample rate %d->%d) - reopening aac encoder\n",
+                    encoder_channels, output_channels, encoder_sample_rate, sample_rate);
+            syslog(LOG_INFO,"audio_encode_thread: input changed (channels %d->%d, sample rate %d->%d) - reopening aac encoder\n",
+                   encoder_channels, output_channels, encoder_sample_rate, sample_rate);
+            aacEncClose(&handle);
+            audio_encoder_ready = 0;
+            source_buffer_size = 0;  // leftover samples are in the old layout
+        }
+
+        if (output_channels <= 0 || sample_rate <= 0 || msg->buffer_size == 0 || !msg->buffer) {
+            fprintf(stderr,"audio_encode_thread: dropping malformed audio buffer (channels:%d sample rate:%d size:%lu)\n",
+                    output_channels, sample_rate, msg->buffer_size);
+            memory_return(core->raw_audio_pool, msg->buffer);
+            msg->buffer = NULL;
+            memory_return(core->fillet_msg_pool, msg);
+            msg = NULL;
+            continue;
+        }
+
         if (!audio_encoder_ready) {
             int audio_object_type;
 
             audio_object_type = 2; // let's set it to MPEG4 AAC Low Complexity for now
             // we can support sbr and other advanced mode later
-            aacEncOpen(&handle, 0, output_channels);
+            if (aacEncOpen(&handle, 0, output_channels) != AACENC_OK) {
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Open AAC Encoder - Restarting Service");
+                _Exit(0);
+            }
             aacEncoder_SetParam(handle, AACENC_SAMPLERATE, sample_rate);
             aacEncoder_SetParam(handle, AACENC_AOT, audio_object_type);
             aacEncoder_SetParam(handle, AACENC_CHANNELORDER, 1); // WAV format order- this is what ffmpeg provides
@@ -159,18 +197,36 @@ void *audio_encode_thread(void *context)
             aacEncoder_SetParam(handle, AACENC_BITRATE, core->cd->transaudio_info[audio_stream].audio_bitrate * 1000);
             aacEncoder_SetParam(handle, AACENC_TRANSMUX, 2); // adts
             aacEncoder_SetParam(handle, AACENC_AFTERBURNER, 1); // higher quality
-            aacEncEncode(handle, NULL, NULL, NULL, NULL);
-            aacEncInfo(handle, &info);
+            if (aacEncEncode(handle, NULL, NULL, NULL, NULL) != AACENC_OK ||
+                aacEncInfo(handle, &info) != AACENC_OK ||
+                info.frameLength == 0) {
+                char errormsg[MAX_MESSAGE_SIZE];
+                snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable To Configure AAC Encoder (channels:%d sample rate:%d) - Restarting Service",
+                         output_channels, sample_rate);
+                send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, errormsg);
+                _Exit(0);
+            }
+            encoder_channels = output_channels;
+            encoder_sample_rate = sample_rate;
             audio_encoder_ready = 1;
         }
 
         requested_length = output_channels * 2 * info.frameLength;
-        memcpy(source_buffer + source_buffer_size, msg->buffer, msg->buffer_size);
-        source_buffer_size += msg->buffer_size;
+        if (source_buffer_size + msg->buffer_size > MAX_SOURCE_BUFFER_SIZE) {
+            // this used to write past the end of source_buffer
+            fprintf(stderr,"audio_encode_thread: source buffer overflow - discarding %d bytes\n", source_buffer_size);
+            source_buffer_size = 0;
+        }
+        if (msg->buffer_size <= MAX_SOURCE_BUFFER_SIZE) {
+            memcpy(source_buffer + source_buffer_size, msg->buffer, msg->buffer_size);
+            source_buffer_size += msg->buffer_size;
+        }
 
-        fprintf(stderr,"audio_encode_thread: source_buffer_size=%d, requested_length=%d\n",
-                source_buffer_size,
-                requested_length);
+        if (core->cd->verbose) {
+            fprintf(stderr,"audio_encode_thread: source_buffer_size=%d, requested_length=%d\n",
+                    source_buffer_size,
+                    requested_length);
+        }
 
         while (source_buffer_size >= requested_length) {
             output_buffer_size = MAX_OUTPUT_BUFFER_SIZE;
@@ -297,6 +353,12 @@ void *audio_monitor_thread(void *context)
                     audio_monitor_time = AUDIO_MONITOR_DEAD_TIME;
                     total_audio_monitor_dead_time += audio_monitor_time;
 
+                    if (monitor_sample_rate <= 0 || monitor_channels <= 0 || monitor_audio_frame_size <= 0) {
+                        // nothing sensible to fill with (frame_delta would be inf/nan
+                        // and the dead_frames loop below unbounded)
+                        msg = (dataqueue_message_struct*)dataqueue_take_back(core->monitoraudio[audio_stream]->input_queue);
+                        continue;
+                    }
                     monitor_ticks_per_sample = (double)(((double)monitor_sample_rate / (double)100000.0)) * (double)2.0 * (double)monitor_channels;
                     frame_delta = (double)monitor_audio_frame_size * (double)0.9 / (double)monitor_ticks_per_sample;
 
@@ -337,18 +399,22 @@ void *audio_monitor_thread(void *context)
                             encode_msg->pts = (int64_t)((double)monitor_anchor_pts+((double)total_dead_frames*(double)frame_delta)); // rolls over?
                             encode_msg->dts = (int64_t)((double)monitor_anchor_dts+((double)total_dead_frames*(double)frame_delta));
 
-                            while (encode_msg->pts > MAX_PTS) {
-                                encode_msg->pts = encode_msg->pts - MAX_PTS;
-                            }
-                            while (encode_msg->dts > MAX_DTS) {
-                                encode_msg->dts = encode_msg->dts - MAX_DTS;
+                            // 33-bit wrap: MAX_PTS itself must become 0 (the old "> MAX_PTS" loop
+                            // left it at 2^33)
+                            encode_msg->pts = encode_msg->pts % MAX_PTS;
+                            if (encode_msg->dts < 0 || encode_msg->dts >= MAX_DTS) {
+                                // dts here is the unwrapped "full time" - only pts wraps, but keep
+                                // the old behaviour of bringing it back into range
+                                encode_msg->dts = encode_msg->dts % MAX_DTS;
                             }
 
-                            fprintf(stderr,"audio_monitor_thread: inserting dead filler frame, pts=%ld, dts=%ld, total=%ld, size=%d\n",
-                                    encode_msg->pts,// - monitor_first_pts,
-                                    encode_msg->dts,// - monitor_first_pts,
-                                    total_audio_monitor_dead_time,
-                                    monitor_audio_frame_size);
+                            if (core->cd->verbose) {
+                                fprintf(stderr,"audio_monitor_thread: inserting dead filler frame, pts=%ld, dts=%ld, total=%ld, size=%d\n",
+                                        encode_msg->pts,// - monitor_first_pts,
+                                        encode_msg->dts,// - monitor_first_pts,
+                                        total_audio_monitor_dead_time,
+                                        monitor_audio_frame_size);
+                            }
 
                             encode_msg->channels = monitor_channels;
                             encode_msg->sample_rate = monitor_sample_rate;
@@ -373,16 +439,14 @@ void *audio_monitor_thread(void *context)
         }
 
         if (!audio_monitor_thread_running) {
-            if (msg) {
-                sorted_frame_struct *frame = (sorted_frame_struct*)msg->buffer;
-                if (frame) {
-                    memory_return(core->raw_audio_pool, frame->buffer);
-                    frame->buffer = NULL;
-                    memory_return(core->frame_msg_pool, frame);
-                    frame = NULL;
-                }
+            // msg->buffer is a raw pcm buffer here (from the decoder), not a
+            // sorted_frame_struct - the old code returned its contents to the
+            // wrong pools
+            while (msg) {
+                memory_return(core->raw_audio_pool, msg->buffer);
+                msg->buffer = NULL;
                 memory_return(core->fillet_msg_pool, msg);
-                msg = NULL;
+                msg = (dataqueue_message_struct*)dataqueue_take_back(core->monitoraudio[audio_stream]->input_queue);
             }
             goto cleanup_audio_monitor_thread;
         }
@@ -390,18 +454,20 @@ void *audio_monitor_thread(void *context)
         if (msg) {
             total_dead_frames = 0;
 
-            if (!monitor_ready) {
-                monitor_audio_frame_size = msg->buffer_size;
-                monitor_ready = 1;
-            }
+            // track the latest frame size - it changes with the channel count and the
+            // filler frames have to match monitor_channels
+            monitor_audio_frame_size = msg->buffer_size;
+            monitor_ready = 1;
             monitor_anchor_pts = msg->pts;
             monitor_anchor_dts = msg->dts;  // not realy dts
             monitor_channels = msg->channels;
             monitor_sample_rate = msg->sample_rate;
             monitor_first_pts = msg->first_pts;
 
-            fprintf(stderr,"audio_monitor_thread: monitored audio information, pts=%ld, dts=%ld, channels=%d, sr=%d\n",
-                    monitor_anchor_pts, monitor_anchor_dts, monitor_channels, monitor_sample_rate);
+            if (core->cd->verbose) {
+                fprintf(stderr,"audio_monitor_thread: monitored audio information, pts=%ld, dts=%ld, channels=%d, sr=%d\n",
+                        monitor_anchor_pts, monitor_anchor_dts, monitor_channels, monitor_sample_rate);
+            }
 
             dataqueue_put_front(core->encodeaudio[audio_stream]->input_queue, msg);
             last_monitor_anchor_dts = monitor_anchor_dts;
@@ -439,6 +505,12 @@ void *audio_decode_thread(void *context)
     int source_samples = 0;
     int output_samples = 0;
     int last_decode_channels = -1;
+    int last_decode_sample_rate = -1;
+    int last_decode_format = -1;
+    int decode_channels = 0;
+    int decode_sample_rate = 0;
+    int swr_output_capacity = 0;
+    int swr_output_channels = 0;
     int output_channels = 2;
     int64_t last_audio_pts = -1;
     int64_t last_data_amount = 0;
@@ -448,13 +520,18 @@ void *audio_decode_thread(void *context)
     int src_nb_channels = 0;
     int previous_updated_output_buffer_size = 0;
     int audio_decode_fail = 0;
-#define AUDIO_WORKING_BUFFER_SIZE 1024*1024
-    uint8_t *inbuf = (uint8_t*)malloc(AUDIO_WORKING_BUFFER_SIZE);
+#define AUDIO_WORKING_BUFFER_SIZE (1024*1024)
+    uint8_t *inbuf = (uint8_t*)malloc(AUDIO_WORKING_BUFFER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE);
     uint8_t *data = NULL;
     int data_size = 0;
 
     free(startup);
     startup = NULL;
+
+    if (!inbuf) {
+        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory (Audio Decoder) - Restarting Service");
+        _Exit(0);
+    }
 
     fprintf(stderr,"status: starting audio decode thread: %d\n", audio_decode_thread_running);
     core->decoded_source_info.decoded_actual_audio_data[audio_stream] = 0;
@@ -489,10 +566,14 @@ restart_decode:
                 int retcode;
 
                 if (audio_decode_fail >= 5) {
+                    fprintf(stderr,"audio_decode_thread: too many audio decode errors - reinitializing the audio decoder\n");
+                    syslog(LOG_WARNING,"audio_decode_thread: too many audio decode errors - reinitializing the audio decoder\n");
                     av_frame_free(&decode_av_frame);
                     av_packet_free(&decode_pkt);
-                    avcodec_close(decode_avctx);
-                    avcodec_free_context(&decode_avctx);
+                    avcodec_free_context(&decode_avctx);   // avcodec_close() was removed in ffmpeg 7+
+                    if (swr_output_buffer) {
+                        av_freep(&swr_output_buffer[0]);   // the samples - this used to leak
+                    }
                     av_freep(&swr_output_buffer);
                     av_parser_close(decode_parser);
                     swr_free(&swr);
@@ -501,9 +582,15 @@ restart_decode:
                     decode_pkt = NULL;
                     decode_avctx = NULL;
                     swr_output_buffer = NULL;
+                    swr_output_capacity = 0;
+                    swr_output_channels = 0;
                     decode_parser = NULL;
                     swr = NULL;
                     data_size = 0;
+                    audio_decode_fail = 0;
+                    last_decode_channels = -1;
+                    last_decode_sample_rate = -1;
+                    last_decode_format = -1;
 
                     audio_decoder_ready = 0;
                 }
@@ -523,12 +610,24 @@ restart_decode:
                         send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unknown Audio Format - Restarting Service");
                         _Exit(0);
                     }
+                    if (!decode_codec) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Audio Decoder Not Available In This FFmpeg Build - Restarting Service");
+                        _Exit(0);
+                    }
                     decode_parser = av_parser_init(decode_codec->id);
                     decode_avctx = avcodec_alloc_context3(decode_codec);
-                    decode_avctx->request_sample_fmt = AV_SAMPLE_FMT_S16;
-                    avcodec_open2(decode_avctx, decode_codec, NULL);
                     decode_av_frame = av_frame_alloc();
                     decode_pkt = av_packet_alloc();
+                    if (!decode_parser || !decode_avctx || !decode_av_frame || !decode_pkt) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Allocate Audio Decoder - Restarting Service");
+                        _Exit(0);
+                    }
+                    decode_avctx->request_sample_fmt = AV_SAMPLE_FMT_S16;
+                    decode_avctx->pkt_timebase = (AVRational){1, 90000};
+                    if (avcodec_open2(decode_avctx, decode_codec, NULL) < 0) {
+                        send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Open Audio Decoder - Restarting Service");
+                        _Exit(0);
+                    }
                     audio_decoder_ready = 1;
                 }//!audio_decoder_ready
 
@@ -552,6 +651,18 @@ restart_decode:
                     first_sync_sample = 0;
                 }
 
+                if (incoming_audio_buffer_size <= 0 || incoming_audio_buffer_size > AUDIO_WORKING_BUFFER_SIZE) {
+                    // nothing usable (or larger than the working buffer)
+                    fprintf(stderr,"audio_decode_thread: dropping audio sample with invalid size %d\n", incoming_audio_buffer_size);
+                    incoming_audio_buffer_size = 0;
+                }
+                if (data_size + incoming_audio_buffer_size > AUDIO_WORKING_BUFFER_SIZE) {
+                    // the unparsed remainder plus this sample would overflow inbuf - drop the
+                    // stale remainder (the parser resyncs on the next frame header)
+                    fprintf(stderr,"audio_decode_thread: audio working buffer overflow - discarding %d bytes\n", data_size);
+                    data_size = 0;
+                }
+
                 if (data_size > 0) {
                     memmove(inbuf, data, data_size);
                     data = inbuf;
@@ -562,6 +673,8 @@ restart_decode:
                     data = inbuf;
                     data_size = incoming_audio_buffer_size;
                 }
+                // decoders may read past the end of the packet (which can point into inbuf)
+                memset(inbuf + (data - inbuf) + data_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
                 core->decoded_source_info.decoded_audio_media_type[audio_stream] = frame->media_type;
 
@@ -569,7 +682,6 @@ restart_decode:
                 // an mpeg2 transport stream
 
                 //decode_pkt->size = 0;
-                fprintf(stderr,"audio_decode_thread: starting audio decode of sample\n");
                 while (data_size > 0) {
                     retcode = av_parser_parse2(decode_parser,
                                                decode_avctx,
@@ -579,17 +691,14 @@ restart_decode:
                                                data_size,
                                                AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
 
-                    fprintf(stderr,"audio_decode_thread: decode_pkt->size=%d  incoming_audio_buffer_size=%d incoming_pts=%ld retcode=%d\n",
-                            decode_pkt->size,
-                            incoming_audio_buffer_size,
-                            frame->full_time,
-                            retcode);
-
-                    syslog(LOG_INFO,"audio_decode_thread: decode_pkt->size=%d  incoming_audio_buffer_size=%d incoming_pts=%ld retcode=%d\n",
-                           decode_pkt->size,
-                           incoming_audio_buffer_size,
-                           frame->full_time,
-                           retcode);
+                    // this was printed and syslogged for every audio packet
+                    if (core->cd->verbose) {
+                        fprintf(stderr,"audio_decode_thread: decode_pkt->size=%d  incoming_audio_buffer_size=%d incoming_pts=%ld retcode=%d\n",
+                                decode_pkt->size,
+                                incoming_audio_buffer_size,
+                                frame->full_time,
+                                retcode);
+                    }
 
                     if (retcode < 0) {
                         fprintf(stderr,"error: unable to parse audio frame - sorry - buffersize:%d\n", incoming_audio_buffer_size);
@@ -630,41 +739,51 @@ restart_decode:
                         int64_t diff_audio = 0;
 
                         retcode = avcodec_receive_frame(decode_avctx, decode_av_frame);
-                        if (retcode == AVERROR(EAGAIN) || retcode == AVERROR_EOF) {
+                        if (retcode < 0) {
+                            // EAGAIN/EOF are normal - anything else used to fall through
+                            // and process a frame that was never filled in
+                            if (retcode != AVERROR(EAGAIN) && retcode != AVERROR_EOF) {
+                                audio_decode_fail++;
+                            }
+                            break;
+                        }
+
+                        decode_channels = decode_av_frame->ch_layout.nb_channels;
+                        if (decode_channels <= 0) {
+                            decode_channels = decode_avctx->ch_layout.nb_channels;
+                        }
+                        decode_sample_rate = decode_av_frame->sample_rate > 0 ? decode_av_frame->sample_rate : decode_avctx->sample_rate;
+                        if (decode_channels <= 0 || decode_sample_rate <= 0 || decode_av_frame->nb_samples <= 0) {
+                            fprintf(stderr,"audio_decode_thread: ignoring decoded frame with no channels/sample rate/samples\n");
+                            audio_decode_fail++;
                             break;
                         }
 
                         if (core->cd->enable_stereo) {
                             output_channels = 2;
                         } else {
-                            output_channels = decode_avctx->channels;
+                            output_channels = decode_channels;
                         }
 
                         audio_frame_size = av_samples_get_buffer_size(NULL,
-                                                                      decode_avctx->channels,
+                                                                      decode_channels,
                                                                       decode_av_frame->nb_samples,
-                                                                      decode_avctx->sample_fmt,
+                                                                      (enum AVSampleFormat)decode_av_frame->format,
                                                                       1);
 
-                        ticks_per_sample = (double)(((double)decode_avctx->sample_rate / (double)100000.0)) * (double)2.0 * (double)output_channels;
+                        ticks_per_sample = (double)(((double)decode_sample_rate / (double)100000.0)) * (double)2.0 * (double)output_channels;
 
                         audio_decode_fail = 0;
 
-                        fprintf(stderr,"audio_decode_thread: decoded audio_frame_size:%d, channels:%d, samplerate:%d, samplefmt:%s, pts:%ld, full:%ld\n",
-                                audio_frame_size,
-                                decode_avctx->channels,
-                                decode_avctx->sample_rate,
-                                av_get_sample_fmt_name(decode_avctx->sample_fmt),
-                                decode_av_frame->pts,
-                                decode_av_frame->pkt_dts);
-
-                        syslog(LOG_INFO,"audio_decode_thread: decoded audio_frame_size:%d, channels:%d, samplerate:%d, samplefmt:%s, pts:%ld, full:%ld\n",
-                               audio_frame_size,
-                               decode_avctx->channels,
-                               decode_avctx->sample_rate,
-                               av_get_sample_fmt_name(decode_avctx->sample_fmt),
-                               decode_av_frame->pts,
-                               decode_av_frame->pkt_dts);
+                        if (core->cd->verbose) {
+                            fprintf(stderr,"audio_decode_thread: decoded audio_frame_size:%d, channels:%d, samplerate:%d, samplefmt:%s, pts:%ld, full:%ld\n",
+                                    audio_frame_size,
+                                    decode_channels,
+                                    decode_sample_rate,
+                                    av_get_sample_fmt_name((enum AVSampleFormat)decode_av_frame->format),
+                                    decode_av_frame->pts,
+                                    decode_av_frame->pkt_dts);
+                        }
 
                         // the ffmpeg decoder should be providing the WAV format order for 5.1 - FrontLeft, FrontRight, Center, LFE, Side/BackLeft, Side/BackRight
                         decode_frame_count++;
@@ -682,14 +801,12 @@ restart_decode:
                             first_decoded_audio_pts = full_time;
                         }
 
-                        fprintf(stderr,"audio_decode_thread: current source audio=%ld, full source audio=%ld, first audio frame=%ld\n",
-                                pts,
-                                full_time,
-                                first_decoded_pts);
-                        syslog(LOG_INFO,"audio_decode_thread: current source audio=%ld, full source audio=%ld, first audio frame=%ld\n",
-                               pts,
-                               full_time,
-                               first_decoded_pts);
+                        if (core->cd->verbose) {
+                            fprintf(stderr,"audio_decode_thread: current source audio=%ld, full source audio=%ld, first audio frame=%ld\n",
+                                    pts,
+                                    full_time,
+                                    first_decoded_pts);
+                        }
                         if (full_time < first_decoded_pts) {
                             char errormsg[MAX_MESSAGE_SIZE];
                             if (frame) {
@@ -701,7 +818,7 @@ restart_decode:
                             memory_return(core->fillet_msg_pool, msg);
                             msg = NULL;
 
-                            fprintf(stderr,"\n\n\n\naudio_decode_thread: current source audio=%ld is less than first audio frame=%ld, waiting to decode...dropping sample\n\n\n\n\n",
+                            fprintf(stderr,"audio_decode_thread: current source audio=%ld is less than first audio frame=%ld, waiting to decode...dropping sample\n",
                                     full_time,
                                     first_decoded_pts);
                             syslog(LOG_INFO,"audio_decode_thread: current source audio=%ld is less than first audio frame=%ld, waiting to decode...dropping sample\n",
@@ -715,99 +832,123 @@ restart_decode:
                             goto restart_decode;
                         }
 
+                        // rebuild the resampler whenever the input changes (the old code only
+                        // checked the channel count, so a sample rate or format change kept
+                        // converting with the wrong parameters)
                         if (swr) {
-                            if (decode_avctx->channels != last_decode_channels && last_decode_channels != -1) {
+                            if (decode_channels != last_decode_channels ||
+                                decode_sample_rate != last_decode_sample_rate ||
+                                decode_av_frame->format != last_decode_format ||
+                                output_channels != dst_nb_channels) {
                                 swr_free(&swr);
                                 swr = NULL;
                             }
                         }
-                        last_decode_channels = decode_avctx->channels;
+                        last_decode_channels = decode_channels;
+                        last_decode_sample_rate = decode_sample_rate;
+                        last_decode_format = decode_av_frame->format;
 
-                        core->decoded_source_info.decoded_audio_channels_input[audio_stream] = decode_avctx->channels;
+                        core->decoded_source_info.decoded_audio_channels_input[audio_stream] = decode_channels;
                         core->decoded_source_info.decoded_audio_channels_output[audio_stream] = output_channels;
-                        core->decoded_source_info.decoded_audio_sample_rate[audio_stream] = decode_avctx->sample_rate;
+                        core->decoded_source_info.decoded_audio_sample_rate[audio_stream] = decode_sample_rate;
 
                         if (!swr) {
-                            swr = swr_alloc();
-                            //we can do 5.1 to 2.0 conversion here
-                            if (decode_avctx->channels == 6 && output_channels == 6) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_5POINT1,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_5POINT1,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_5POINT1);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_5POINT1);
-                            } else if (decode_avctx->channels == 6 && output_channels == 2) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_5POINT1,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_STEREO,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_STEREO);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_5POINT1);
-                                //"pan=stereo|FL=FC+0.30*FL+0.30*BL|FR=FC+0.30*FR+0.30*BR"
-                            } else if (decode_avctx->channels == 3 && output_channels == 2) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_2POINT1,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_STEREO,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_STEREO);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_2POINT1);
-                            } else if (decode_avctx->channels == 4 && output_channels == 2) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_QUAD,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_STEREO,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_STEREO);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_QUAD);
-                            } else if (decode_avctx->channels == 1 && output_channels == 2) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_MONO,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_STEREO,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_STEREO);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_MONO);
-                            } else if (decode_avctx->channels == 2) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_STEREO,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_STEREO,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_STEREO);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_STEREO);
-                            } else if (decode_avctx->channels == 1) {
-                                av_opt_set_int(swr,"in_channel_layout",AV_CH_LAYOUT_MONO,0);
-                                av_opt_set_int(swr,"out_channel_layout",AV_CH_LAYOUT_MONO,0);
-                                dst_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_MONO);
-                                src_nb_channels = av_get_channel_layout_nb_channels(AV_CH_LAYOUT_MONO);
-                            }
-                            av_opt_set_int(swr,"internal_sample_fmt",AV_SAMPLE_FMT_NONE,0);
-                            av_opt_set_int(swr,"in_sample_rate",decode_avctx->sample_rate,0);
-                            // at some point, it might be useful to bring all of the audio to 48khz for the best
-                            // compatibility across devices
-                            av_opt_set_int(swr,"out_sample_rate",decode_avctx->sample_rate,0);
-                            av_opt_set_sample_fmt(swr,"in_sample_fmt",decode_avctx->sample_fmt,0);
-                            av_opt_set_sample_fmt(swr,"out_sample_fmt",AV_SAMPLE_FMT_S16,0);
-                            swr_init(swr);
-                        }
-                        // check sample_fmt to calculate the correct number of samples, right now this assumes more than 16-bit
-                        source_samples = audio_frame_size / (2 * 2 * decode_avctx->channels);
-                        output_samples = av_rescale_rnd(swr_get_delay(swr, decode_avctx->sample_rate) + source_samples,
-                                                        decode_avctx->sample_rate, decode_avctx->sample_rate, AV_ROUND_UP);
+                            AVChannelLayout in_layout;
+                            AVChannelLayout out_layout;
+                            int swr_err;
 
-                        if (!swr_output_buffer) {
-                            av_samples_alloc_array_and_samples(&swr_output_buffer,
-                                                               &output_stride,
-                                                               dst_nb_channels,
-                                                               output_samples,
-                                                               AV_SAMPLE_FMT_S16,
-                                                               0);
-                            free(swr_output_buffer[0]);
-                            av_samples_alloc(swr_output_buffer,
-                                             &output_stride,
-                                             dst_nb_channels,
-                                             output_samples,
-                                             AV_SAMPLE_FMT_S16,
-                                             1);
+                            memset(&in_layout, 0, sizeof(in_layout));
+                            memset(&out_layout, 0, sizeof(out_layout));
+                            // FFmpeg 5.1+/9.x channel layout API (channels/channel_layout were removed)
+                            if (decode_av_frame->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC &&
+                                decode_av_frame->ch_layout.nb_channels == decode_channels) {
+                                av_channel_layout_copy(&in_layout, &decode_av_frame->ch_layout);
+                            } else {
+                                av_channel_layout_default(&in_layout, decode_channels);
+                            }
+                            if (output_channels == decode_channels) {
+                                av_channel_layout_copy(&out_layout, &in_layout);
+                            } else if (output_channels == 2) {
+                                // 5.1/2.1/quad/mono -> stereo (downmix/upmix done by swr)
+                                out_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+                            } else {
+                                av_channel_layout_default(&out_layout, output_channels);
+                            }
+                            swr_err = swr_alloc_set_opts2(&swr,
+                                                          &out_layout, AV_SAMPLE_FMT_S16, decode_sample_rate,
+                                                          &in_layout, (enum AVSampleFormat)decode_av_frame->format, decode_sample_rate,
+                                                          0, NULL);
+                            if (swr_err >= 0) {
+                                swr_err = swr_init(swr);
+                            }
+                            av_channel_layout_uninit(&in_layout);
+                            av_channel_layout_uninit(&out_layout);
+                            if (swr_err < 0) {
+                                char errormsg[MAX_MESSAGE_SIZE];
+                                swr_free(&swr);
+                                swr = NULL;
+                                snprintf(errormsg, MAX_MESSAGE_SIZE-1, "Unable to configure audio resampler (%d channels, %d Hz)", decode_channels, decode_sample_rate);
+                                fprintf(stderr,"audio_decode_thread: error: %s\n", errormsg);
+                                send_signal(core, SIGNAL_DECODE_ERROR, errormsg);
+                                audio_decode_fail++;
+                                break;
+                            }
+                            dst_nb_channels = output_channels;
+                            src_nb_channels = decode_channels;
+                        }
+
+                        // the actual number of samples in the frame (the old size/(4*channels)
+                        // calculation assumed 32-bit samples and halved s16 input)
+                        source_samples = decode_av_frame->nb_samples;
+                        output_samples = swr_get_out_samples(swr, source_samples);
+                        if (output_samples <= 0) {
+                            output_samples = source_samples;
+                        }
+
+                        // (re)allocate the conversion buffer when it is too small or the
+                        // channel count changed - it used to be allocated once and then
+                        // overflowed by a bigger frame or a channel change
+                        if (!swr_output_buffer ||
+                            output_samples > swr_output_capacity ||
+                            dst_nb_channels != swr_output_channels) {
+                            if (swr_output_buffer) {
+                                av_freep(&swr_output_buffer[0]);
+                                av_freep(&swr_output_buffer);
+                            }
+                            if (av_samples_alloc_array_and_samples(&swr_output_buffer,
+                                                                   &output_stride,
+                                                                   dst_nb_channels,
+                                                                   output_samples,
+                                                                   AV_SAMPLE_FMT_S16,
+                                                                   0) < 0) {
+                                swr_output_buffer = NULL;
+                                swr_output_capacity = 0;
+                                send_direct_error(core, SIGNAL_DIRECT_ERROR_RAWPOOL, "Unable to allocate audio conversion buffer - Restarting Service");
+                                _Exit(0);
+                            }
+                            swr_output_capacity = output_samples;
+                            swr_output_channels = dst_nb_channels;
                         }
 
                         int ret = swr_convert(swr,
                                               swr_output_buffer,
-                                              output_samples,
-                                              (const uint8_t **)&decode_av_frame->data[0],
+                                              swr_output_capacity,
+                                              (const uint8_t **)decode_av_frame->extended_data,
                                               source_samples);
+                        if (ret <= 0) {
+                            // nothing produced - do not queue empty buffers (and do not
+                            // spin in the silence insertion loop below with a 0 size)
+                            if (ret < 0) {
+                                audio_decode_fail++;
+                            }
+                            continue;
+                        }
 
                         output_samples = av_samples_get_buffer_size(&output_stride, dst_nb_channels,
                                                                     ret, AV_SAMPLE_FMT_S16, 1);
-                        //fprintf(stderr,"audio_decode_thread: swr_convert, output_samples=%d source_samples=%d ret=%d\n",
-                        //        output_samples, source_samples, ret);
-
+                        if (output_samples <= 0) {
+                            continue;
+                        }
                         updated_output_buffer_size = output_samples;
 
                         //fprintf(stderr,"audio_decode_thread: output_samples=%d output_channels=%d updated_output_buffer_size=%d first_decoded_pts=%ld\n",
@@ -822,10 +963,10 @@ restart_decode:
 
                                 pthread_mutex_lock(core->audio_mutex[audio_stream]);
                                 diff_audio = expected_audio_data - core->decoded_source_info.decoded_actual_audio_data[audio_stream];
-                                fprintf(stderr,"audio_decode_thread: expected audio data:%ld   actual audio data:%ld   full_time:%ld delta:%ld  ticks_per_sample:%f\n",
-                                        expected_audio_data, core->decoded_source_info.decoded_actual_audio_data[audio_stream], full_time, diff_audio, ticks_per_sample);
-                                syslog(LOG_INFO,"audio_decode_thread: expected audio data:%ld   actual audio data:%ld   full_time:%ld delta:%ld  ticks_per_sample:%f\n",
-                                       expected_audio_data, core->decoded_source_info.decoded_actual_audio_data[audio_stream], full_time, diff_audio, ticks_per_sample);
+                                if (core->cd->verbose) {
+                                    fprintf(stderr,"audio_decode_thread: expected audio data:%ld   actual audio data:%ld   full_time:%ld delta:%ld  ticks_per_sample:%f\n",
+                                            expected_audio_data, core->decoded_source_info.decoded_actual_audio_data[audio_stream], full_time, diff_audio, ticks_per_sample);
+                                }
                                 pthread_mutex_unlock(core->audio_mutex[audio_stream]);
 
                                 // check how much source audio we have vs. how much we should have
@@ -862,6 +1003,11 @@ restart_decode:
                         } else {
                             previous_updated_output_buffer_size = updated_output_buffer_size;
                         }
+                        if (updated_output_buffer_size <= 0) {
+                            // a 0 byte frame would make the silence insertion loop below
+                            // (while diff_audio >= updated_output_buffer_size) never end
+                            continue;
+                        }
                         pthread_mutex_lock(core->audio_mutex[audio_stream]);
                         core->decoded_source_info.decoded_actual_audio_data[audio_stream] += updated_output_buffer_size;
                         pthread_mutex_unlock(core->audio_mutex[audio_stream]);
@@ -873,8 +1019,14 @@ restart_decode:
                             send_direct_error(core, SIGNAL_DIRECT_ERROR_RAWPOOL, "Out of Uncompressed Audio Buffers - Restarting Service");
                             _Exit(0);
                         }
-                        // check size
-                        memcpy(decoded_audio_buffer, swr_output_buffer[0], updated_output_buffer_size);
+                        // updated_output_buffer_size can be the previous frame's size (malformed
+                        // case above) - never copy more than swr actually produced
+                        if (updated_output_buffer_size > output_samples) {
+                            memcpy(decoded_audio_buffer, swr_output_buffer[0], output_samples);
+                            memset(decoded_audio_buffer + output_samples, 0, updated_output_buffer_size - output_samples);
+                        } else {
+                            memcpy(decoded_audio_buffer, swr_output_buffer[0], updated_output_buffer_size);
+                        }
 
                         if (current_sample_out == 0) {
                             if (last_audio_pts != -1) {
@@ -891,17 +1043,18 @@ restart_decode:
 
                         pthread_mutex_lock(core->audio_mutex[audio_stream]);
                         total_audio_time_output = (int64_t)((double)core->decoded_source_info.decoded_actual_audio_data[audio_stream]) / ((double)dst_nb_channels * (double)2.0);
-                        total_audio_time_output = (int64_t)((double)total_audio_time_output * (double)90000 / (double)decode_avctx->sample_rate);
+                        total_audio_time_output = (int64_t)((double)total_audio_time_output * (double)90000 / (double)decode_sample_rate);
                         pthread_mutex_unlock(core->audio_mutex[audio_stream]);
 
                         output_pts_full_time = (int64_t)first_decoded_audio_pts + (int64_t)total_audio_time_output;
                         output_pts = output_pts_full_time % (int64_t)8589934592;
 
-                        fprintf(stderr,"audio_decode_thread: first_decoded_audio_pts=%ld, total_audio_time_output=%ld, ticks_per_sample=%.2f, decoded_audio_data=%ld\n",
-                                first_decoded_audio_pts,
-                                total_audio_time_output,
-                                ticks_per_sample,
-                                core->decoded_source_info.decoded_actual_audio_data[audio_stream]);
+                        if (core->cd->verbose) {
+                            fprintf(stderr,"audio_decode_thread: first_decoded_audio_pts=%ld, total_audio_time_output=%ld, ticks_per_sample=%.2f\n",
+                                    first_decoded_audio_pts,
+                                    total_audio_time_output,
+                                    ticks_per_sample);
+                        }
 
                         if (diff_audio >= updated_output_buffer_size*8) {
                             diff_audio = updated_output_buffer_size*8;
@@ -925,9 +1078,9 @@ restart_decode:
                                 if (core->cd->enable_stereo) {
                                     encode_msg->channels = output_channels;
                                 } else {
-                                    encode_msg->channels = decode_avctx->channels;
+                                    encode_msg->channels = decode_channels;
                                 }
-                                encode_msg->sample_rate = decode_avctx->sample_rate;
+                                encode_msg->sample_rate = decode_sample_rate;
                                 encode_msg->first_pts = first_decoded_pts;
                                 dataqueue_put_front(core->monitoraudio[audio_stream]->input_queue, encode_msg);
                             } else {
@@ -947,7 +1100,7 @@ restart_decode:
                             pthread_mutex_lock(core->audio_mutex[audio_stream]);
                             total_audio_time_output = (int64_t)((double)core->decoded_source_info.decoded_actual_audio_data[audio_stream]) / ((double)dst_nb_channels * (double)2.0);
                             pthread_mutex_unlock(core->audio_mutex[audio_stream]);
-                            total_audio_time_output = (int64_t)((double)total_audio_time_output * (double)90000 / (double)decode_avctx->sample_rate);
+                            total_audio_time_output = (int64_t)((double)total_audio_time_output * (double)90000 / (double)decode_sample_rate);
                             //total_audio_time_output = (int64_t)((double)ticks_per_sample * (double)core->decoded_source_info.decoded_actual_audio_data[audio_stream]);
                             output_pts_full_time = (int64_t)first_decoded_audio_pts + (int64_t)total_audio_time_output;
                             output_pts = output_pts_full_time % (int64_t)8589934592;
@@ -972,11 +1125,13 @@ restart_decode:
                                 if (core->cd->enable_stereo) {
                                     encode_msg->channels = output_channels;
                                 } else {
-                                    encode_msg->channels = decode_avctx->channels;
+                                    encode_msg->channels = decode_channels;
                                 }
-                                encode_msg->sample_rate = decode_avctx->sample_rate;
+                                encode_msg->sample_rate = decode_sample_rate;
                                 encode_msg->first_pts = first_decoded_pts;
-                                fprintf(stderr,"audio_decode_thread: sending out decoded audio frame, pts=%ld\n", output_pts_full_time);
+                                if (core->cd->verbose) {
+                                    fprintf(stderr,"audio_decode_thread: sending out decoded audio frame, pts=%ld\n", output_pts_full_time);
+                                }
                                 dataqueue_put_front(core->monitoraudio[audio_stream]->input_queue, encode_msg);
                             } else {
                                 send_direct_error(core, SIGNAL_DIRECT_ERROR_MSGPOOL, "Out of Message Buffers - Restarting Service");
@@ -1007,8 +1162,10 @@ cleanup_audio_decoder_thread:
 
     av_frame_free(&decode_av_frame);
     av_packet_free(&decode_pkt);
-    avcodec_close(decode_avctx);
     avcodec_free_context(&decode_avctx);
+    if (swr_output_buffer) {
+        av_freep(&swr_output_buffer[0]);
+    }
     av_freep(&swr_output_buffer);
     av_parser_close(decode_parser);
     swr_free(&swr);
@@ -1017,40 +1174,60 @@ cleanup_audio_decoder_thread:
     return NULL;
 }
 
+static int start_audio_thread(fillet_app_struct *core, pthread_t *thread_id, void *(*thread_func)(void*), int instance)
+{
+    startup_buffer_struct *startup;
+
+    startup = (startup_buffer_struct*)malloc(sizeof(startup_buffer_struct));
+    if (!startup) {
+        return -1;
+    }
+    startup->instance = instance;
+    startup->core = core;
+    if (pthread_create(thread_id, NULL, thread_func, (void*)startup) != 0) {
+        free(startup);   // the thread frees it once it is running
+        return -1;
+    }
+    return 0;
+}
+
 int start_audio_transcode_threads(fillet_app_struct *core)
 {
     int current_audio;
 
     for (current_audio = 0; current_audio < MAX_AUDIO_SOURCES; current_audio++) {
         core->audio_mutex[current_audio] = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+        if (!core->audio_mutex[current_audio]) {
+            send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Out of Memory Starting Audio Transcoder - Restarting Service");
+            _Exit(0);
+        }
         pthread_mutex_init(core->audio_mutex[current_audio], NULL);
     }
 
+    // a partially started transcoder can not work - restart the service like the
+    // other fatal errors (the container brings it back up)
     audio_encode_thread_running = 1;
     for (current_audio = 0; current_audio < MAX_AUDIO_SOURCES; current_audio++) {
-        startup_buffer_struct *startup;
-        startup = (startup_buffer_struct*)malloc(sizeof(startup_buffer_struct));
-        startup->instance = current_audio;
-        startup->core = core;
-        pthread_create(&audio_encode_thread_id[current_audio], NULL, audio_encode_thread, (void*)startup);
+        if (start_audio_thread(core, &audio_encode_thread_id[current_audio], audio_encode_thread, current_audio) < 0) {
+            send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Start Audio Encode Thread - Restarting Service");
+            _Exit(0);
+        }
     }
 
     audio_monitor_thread_running = 1;
     for (current_audio = 0; current_audio < MAX_AUDIO_SOURCES; current_audio++) {
-        startup_buffer_struct *startup;
-        startup = (startup_buffer_struct*)malloc(sizeof(startup_buffer_struct));
-        startup->instance = current_audio;
-        startup->core = core;
-        pthread_create(&audio_monitor_thread_id[current_audio], NULL, audio_monitor_thread, (void*)startup);
+        if (start_audio_thread(core, &audio_monitor_thread_id[current_audio], audio_monitor_thread, current_audio) < 0) {
+            send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Start Audio Monitor Thread - Restarting Service");
+            _Exit(0);
+        }
     }
 
     audio_decode_thread_running = 1;
     for (current_audio = 0; current_audio < MAX_AUDIO_SOURCES; current_audio++) {
-        startup_buffer_struct *startup;
-        startup = (startup_buffer_struct*)malloc(sizeof(startup_buffer_struct));
-        startup->instance = current_audio;
-        startup->core = core;
-        pthread_create(&audio_decode_thread_id[current_audio], NULL, audio_decode_thread, (void*)startup);
+        if (start_audio_thread(core, &audio_decode_thread_id[current_audio], audio_decode_thread, current_audio) < 0) {
+            send_direct_error(core, SIGNAL_DIRECT_ERROR_UNKNOWN, "Unable To Start Audio Decode Thread - Restarting Service");
+            _Exit(0);
+        }
     }
 
     return 0;
@@ -1060,6 +1237,7 @@ int stop_audio_transcode_threads(fillet_app_struct *core)
 {
     int current_audio;
 
+    // decode -> monitor -> encode so each stage stops after the one feeding it
     audio_decode_thread_running = 0;
     for (current_audio = 0; current_audio < MAX_AUDIO_SOURCES; current_audio++) {
         pthread_join(audio_decode_thread_id[current_audio], NULL);
@@ -1076,9 +1254,11 @@ int stop_audio_transcode_threads(fillet_app_struct *core)
     }
 
     for (current_audio = 0; current_audio < MAX_AUDIO_SOURCES; current_audio++) {
-        pthread_mutex_destroy(core->audio_mutex[current_audio]);
-        free(core->audio_mutex[current_audio]);
-        core->audio_mutex[current_audio] = NULL;
+        if (core->audio_mutex[current_audio]) {
+            pthread_mutex_destroy(core->audio_mutex[current_audio]);
+            free(core->audio_mutex[current_audio]);
+            core->audio_mutex[current_audio] = NULL;
+        }
     }
 
     return 0;

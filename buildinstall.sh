@@ -24,7 +24,7 @@ fi
 cp fillet ./docker
 pushd ./docker
 echo "STATUS- building Docker container image"
-sudo docker build -t dockerfillet .
+sudo docker build --build-arg UBUNTU_VERSION=$(. /etc/os-release && echo "$VERSION_ID") -t dockerfillet .
 popd
 
 pushd /var/app

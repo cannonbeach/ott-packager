@@ -31,14 +31,14 @@
 
 #define UDP_MAX_SOCKETS     32
 #define UDP_MAX_IFNAME      32
-#define UDP_MAX_SOCKET_SIZE 1024*1024
+#define UDP_MAX_SOCKET_SIZE (1024*1024)
 
 #if defined(__cplusplus)
 extern "C" {
 #endif
 
-    void socket_udp_global_init();
-    void socket_udp_global_destroy();
+    void socket_udp_global_init(void);
+    void socket_udp_global_destroy(void);
     int socket_udp_close(int udp_socket);
     int socket_udp_open(const char *iface,
                         const char *addr,
@@ -46,7 +46,8 @@ extern "C" {
                         int flags,
                         int ttl);
     int socket_udp_read(int udp_socket, uint8_t *buf, int size);
-    int socket_udp_ready(int udp_socket, int timeout, fd_set *sockset);
+    int socket_udp_read_nowait(int udp_socket, uint8_t *buf, int size);
+    int socket_udp_ready(int udp_socket, int timeout);
 
 #if defined(__cplusplus)
 }

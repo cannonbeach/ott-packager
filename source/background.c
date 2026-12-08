@@ -65,7 +65,7 @@ int build_response_repackage(fillet_app_struct *core, char *response_buffer, int
 {
     char status_response[MAX_RESPONSE_SIZE];
     char response_timestamp[MAX_STR_SIZE];
-#define MAX_LIST_SIZE MAX_RESPONSE_SIZE/4
+#define MAX_LIST_SIZE (MAX_RESPONSE_SIZE/4)
     char input_streams[MAX_LIST_SIZE];
     char output_streams[MAX_LIST_SIZE];
     time_t current;
@@ -82,7 +82,7 @@ int build_response_repackage(fillet_app_struct *core, char *response_buffer, int
     strftime(response_timestamp,MAX_STR_SIZE-1,"%Y-%m-%dT%H:%M:%SZ", &currentUTC);
 
     snprintf(scratch,MAX_STR_SIZE-1,"        \"vstreams\": [");
-    strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+    strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
     for (source = 0; source < core->cd->active_video_sources; source++) {
         video_stream_struct *vstream = (video_stream_struct*)core->source_video_stream[source].video_stream;
 
@@ -92,20 +92,20 @@ int build_response_repackage(fillet_app_struct *core, char *response_buffer, int
                  core->fillet_video_input[source].interface,
                  vstream->video_bitrate / 1000);
 
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         if (source == core->cd->active_video_sources - 1) {
             snprintf(scratch,MAX_STR_SIZE-1,"\n");
         } else {
             snprintf(scratch,MAX_STR_SIZE-1,",\n");
         }
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
     }
 
     snprintf(scratch,MAX_STR_SIZE-1,"],\n");
-    strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+    strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
 
     snprintf(scratch,MAX_STR_SIZE-1,"        \"astreams\": [");
-    strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+    strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
     for (source = 0; source < core->cd->active_audio_sources; source++) {
         audio_stream_struct *astream = (audio_stream_struct*)core->source_audio_stream[source].audio_stream;
 
@@ -115,17 +115,17 @@ int build_response_repackage(fillet_app_struct *core, char *response_buffer, int
                  core->fillet_audio_input[source].interface,
                  astream->audio_bitrate / 1000);
 
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         if (source == core->cd->active_audio_sources - 1) {
             snprintf(scratch,MAX_STR_SIZE-1,"\n");
         } else {
             snprintf(scratch,MAX_STR_SIZE-1,",\n");
         }
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
     }
 
     snprintf(scratch,MAX_STR_SIZE-1,"],\n");
-    strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+    strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
 
     snprintf(status_response, MAX_RESPONSE_SIZE-1,
              "{\n"
@@ -216,7 +216,7 @@ int build_response_transcode(fillet_app_struct *core, char *response_buffer, int
 #if defined(ENABLE_TRANSCODE)
     char status_response[MAX_RESPONSE_SIZE];
     char response_timestamp[MAX_STR_SIZE];
-#define MAX_LIST_SIZE MAX_RESPONSE_SIZE/4
+#define MAX_LIST_SIZE (MAX_RESPONSE_SIZE/4)
     char input_streams[MAX_LIST_SIZE];
     char output_streams[MAX_LIST_SIZE];
     time_t current;
@@ -245,25 +245,25 @@ int build_response_transcode(fillet_app_struct *core, char *response_buffer, int
         video_stream_struct *vstream = (video_stream_struct*)core->source_video_stream[source].video_stream;
 
         snprintf(scratch,MAX_STR_SIZE-1,"            \"stream%d\": {\n", source);
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"source-ip\": \"%s:%d\",\n",
                  core->cd->active_video_source[source].active_ip,
                  core->cd->active_video_source[source].active_port);
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"video-bitrate\": %ld,\n", vstream->video_bitrate);
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"video-first-timestamp\": %ld,\n", vstream->first_timestamp);
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"video-current-duration\": %ld,\n", vstream->last_full_time);
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"video-received-frames\": %ld\n", vstream->current_receive_count);
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
         if (source == core->cd->active_video_sources - 1) {
             snprintf(scratch,MAX_STR_SIZE-1,"            }\n");
         } else {
             snprintf(scratch,MAX_STR_SIZE-1,"            },\n");
         }
-        strncat(input_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(input_streams, scratch, sizeof(input_streams) - strlen(input_streams) - 1);
     }
 
     for (output = 0; output < num_outputs; output++) {
@@ -273,23 +273,23 @@ int build_response_transcode(fillet_app_struct *core, char *response_buffer, int
         int video_bitrate = core->cd->transvideo_info[output].video_bitrate;
 
         snprintf(scratch,MAX_STR_SIZE-1,"            \"stream%d\": {\n", output);
-        strncat(output_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(output_streams, scratch, sizeof(output_streams) - strlen(output_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"output-width\": %d,\n",
                  output_width);
-        strncat(output_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(output_streams, scratch, sizeof(output_streams) - strlen(output_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"output-height\": %d,\n",
                  output_height);
-        strncat(output_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(output_streams, scratch, sizeof(output_streams) - strlen(output_streams) - 1);
         snprintf(scratch,MAX_STR_SIZE-1,"                \"video-bitrate\": %d\n",
                  video_bitrate);
-        strncat(output_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(output_streams, scratch, sizeof(output_streams) - strlen(output_streams) - 1);
 
         if (output == num_outputs - 1) {
             snprintf(scratch,MAX_STR_SIZE-1,"            }\n");
         } else {
             snprintf(scratch,MAX_STR_SIZE-1,"            },\n");
         }
-        strncat(output_streams, scratch, MAX_LIST_SIZE-1);
+        strncat(output_streams, scratch, sizeof(output_streams) - strlen(output_streams) - 1);
     }
 
     current = time(NULL);
@@ -431,13 +431,23 @@ void *status_thread(void *context)
     char *response_buffer = NULL;
     char signal_url[MAX_STR_SIZE];
 
-    curl_global_init(CURL_GLOBAL_ALL);
+    // curl_global_init() is done once in main() (it is not thread safe)
     response_buffer = (char*)malloc(MAX_RESPONSE_SIZE);
-    while (1) {
+    if (!response_buffer) {
+        syslog(LOG_ERR,"SESSION:%d (RESTFUL) ERROR: out of memory, status reporting disabled\n", core->session_id);
+        return NULL;
+    }
+    // runs until main clears source_running at shutdown (it used to never exit)
+    while (core->source_running) {
         struct curl_slist *optional_data = NULL;
         int content_length = 0;
 
         curl = curl_easy_init();
+        if (!curl) {
+            syslog(LOG_ERR,"SESSION:%d (RESTFUL) ERROR: curl_easy_init failed\n", core->session_id);
+            sleep(1);
+            continue;
+        }
         optional_data = curl_slist_append(optional_data, "Content-Type: application/json");
         optional_data = curl_slist_append(optional_data, "Expect:");
 
@@ -449,12 +459,14 @@ void *status_thread(void *context)
             build_response_repackage(core, response_buffer, &content_length, 0);
         }
 
-        fprintf(stderr,"%s", response_buffer);
+        if (core->cd->verbose) {
+            fprintf(stderr,"%s", response_buffer);
+        }
 
         snprintf(signal_url,MAX_STR_SIZE-1,"http://127.0.0.1:8080/api/v1/status_update/%d",core->cd->identity);
 
         curl_easy_setopt(curl, CURLOPT_URL, signal_url);
-        curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
+        curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L);
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "POST");
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, (char*)response_buffer);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)content_length);
@@ -470,10 +482,12 @@ void *status_thread(void *context)
             syslog(LOG_ERR,"SESSION:%d (RESTFUL) FATAL ERROR: UNABLE TO PROVIDE STATUS INFO\n",
                    core->session_id);
         }
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, (long*)&http_code);
-        fprintf(stderr,"SESSION:%d (RESTFUL) STATUS: HTTPCODE:%lu\n",
-                core->session_id,
-                (long)http_code);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        if (core->cd->verbose || http_code != 200) {
+            fprintf(stderr,"SESSION:%d (RESTFUL) STATUS: HTTPCODE:%ld\n",
+                    core->session_id,
+                    http_code);
+        }
         curl_easy_cleanup(curl);
         curl_slist_free_all(optional_data);
         optional_data = NULL;
@@ -555,9 +569,13 @@ void *client_thread(void *context)
         FD_ZERO(&commset);
         FD_SET(server, &commset);
 
+        // select() modifies the timeout on linux - reset it every time
+        // (otherwise it becomes 0 after the first timeout and the loop spins)
+        server_wait.tv_sec = 0;
+        server_wait.tv_usec = 150000;
         err = select(server + 1, &commset, NULL, NULL, &server_wait);
-        if (err == 0) {
-            // nothing - go back around again
+        if (err <= 0) {
+            // nothing (or EINTR) - go back around again
             continue;
         }
         //incoming connection
@@ -568,6 +586,9 @@ void *client_thread(void *context)
             unsigned int newclientsize = sizeof(newclientaddr);
 
             client = accept(server, (struct sockaddr *)&newclientaddr, &newclientsize);
+            if (client < 0) {
+                continue;
+            }
             syslog(LOG_INFO,"SESSION:%d (RESTFUL) STATUS: RECEIVED CONNECTION ON PORT %d FROM %s:%d\n",
                    core->session_id, port, inet_ntoa(newclientaddr.sin_addr), ntohs(newclientaddr.sin_port));
 
@@ -589,6 +610,8 @@ void *client_thread(void *context)
                 if (vals != 3) {
                     syslog(LOG_WARNING,"SESSION:%d (RESTFUL) WARNING: RECEIVED MALFORMED DATA\n",
                            core->session_id);
+                    close(client);   // was leaked
+                    client = -1;
                     continue;
                 }
                 syslog(LOG_INFO,"SESSION:%d (RESTFUL) STATUS: RECEIVED HTTP REQUEST (METHOD:%s,URL:%s,VER:%s)\n",
@@ -785,6 +808,10 @@ void *client_thread(void *context)
                            core->session_id);
                     continue;
                 }
+            } else {
+                // peer closed or error - the descriptor used to be leaked here
+                close(client);
+                client = -1;
             }
         }
     }

@@ -29,7 +29,7 @@
 #define MAX_TRACKS          2
 
 #define MAX_NAME_SIZE       512
-#define MAX_MP4_SIZE        16*1024*1024   //16mb - this may become an issue at high bitrates
+#define MAX_MP4_SIZE        (16*1024*1024)   // initial size - grown on demand in fmp4_fragment_end()
 
 #define MEDIA_TYPE_AAC      0x01
 #define MEDIA_TYPE_AC3      0x02
@@ -40,7 +40,7 @@
 #define MEDIA_TYPE_HEVC     0x11
 #define MEDIA_TYPE_MPEG2    0x12
 
-#define MAX_FRAGMENTS       20*60    // 60 fps @ 20 seconds
+#define MAX_FRAGMENTS       (20*60)    // 60 fps @ 20 seconds
 #define MAX_PRIVATE_DATA_SIZE  256
 #define MAX_AUDIO_CONFIG_SIZE  16
 
@@ -110,6 +110,7 @@ typedef struct _fragment_file_struct_
     int64_t                buffer_offset;
     int64_t                initial_offset;
     uint8_t                *buffer;
+    int64_t                buffer_size;      // allocated size of buffer
 } fragment_file_struct;
 
 int fmp4_audio_fragment_add(fragment_file_struct *fmp4,

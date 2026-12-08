@@ -32,6 +32,7 @@
 #include <signal.h>
 #include <execinfo.h>
 #include <syslog.h>
+#include <poll.h>
 #include <netdb.h>
 #include <ifaddrs.h>
 #include <math.h>
@@ -58,25 +59,34 @@ typedef struct _local_socket_struct_ {
     int                       udp_socket;
     int                       mcast;
     struct ip_mreq            multicastreq;
-    struct ip_mreq_source     mreq_source;
 } local_socket_struct;
 
 static local_socket_struct socket_table[UDP_MAX_SOCKETS];
+// the table is used by every udp source thread (open/close/reopen) concurrently
+static pthread_mutex_t socket_table_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void socket_udp_global_init()
+void socket_udp_global_init(void)
 {
     int i;
+    pthread_mutex_lock(&socket_table_lock);
     for (i = 0; i < UDP_MAX_SOCKETS; i++) {
         memset(&socket_table[i], 0, sizeof(local_socket_struct));
         socket_table[i].unused = 1;
         socket_table[i].udp_socket = -1;
     }
+    pthread_mutex_unlock(&socket_table_lock);
     return;
 }
 
 int socket_udp_close(int udp_socket)
 {
     int i;
+
+    if (udp_socket < 0) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&socket_table_lock);
     for (i = 0; i < UDP_MAX_SOCKETS; i++) {
         if (socket_table[i].udp_socket == udp_socket &&
             socket_table[i].unused == 0) {
@@ -88,20 +98,32 @@ int socket_udp_close(int udp_socket)
             socket_table[i].unused = 1;
             socket_table[i].udp_socket = -1;
             socket_table[i].mcast = 0;
-            close(udp_socket);
-            return 0;
+            break;
         }
     }
-    return -1;
+    pthread_mutex_unlock(&socket_table_lock);
+
+    // always close the descriptor, even if it was never registered in the
+    // table (the old code leaked it in that case)
+    close(udp_socket);
+    return 0;
 }
 
-void socket_udp_global_destroy()
+void socket_udp_global_destroy(void)
 {
     int i;
+    int sockets[UDP_MAX_SOCKETS];
+    int count = 0;
+
+    pthread_mutex_lock(&socket_table_lock);
     for (i = 0; i < UDP_MAX_SOCKETS; i++) {
-        if (socket_table[i].udp_socket != -1) {
-            socket_udp_close(socket_table[i].udp_socket);
+        if (!socket_table[i].unused && socket_table[i].udp_socket != -1) {
+            sockets[count++] = socket_table[i].udp_socket;
         }
+    }
+    pthread_mutex_unlock(&socket_table_lock);
+    for (i = 0; i < count; i++) {
+        socket_udp_close(sockets[i]);
     }
     return;
 }
@@ -111,7 +133,6 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
     struct ifreq ifr;
     struct sockaddr_in local_addr;
     struct in_addr ip_addr;
-    struct ip_mreq multicastreq;
     struct ifaddrs *ifaddr = NULL;
     struct ifaddrs *ifa = NULL;
     struct in_addr interface_address;
@@ -123,30 +144,32 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
     char interface_name[UDP_MAX_IFNAME];
     int family = AF_INET;
     int s;
+    int registered = 0;
     char host[NI_MAXHOST];
-    struct in_addr addrcheck;
 
     memset(host, 0, sizeof(host));
+    memset(&local_addr, 0, sizeof(local_addr));
+    interface_address.s_addr = htonl(INADDR_ANY);
 
-    if (inet_aton(addr, &addrcheck) == 0) {
+    if (!addr || inet_aton(addr, &ip_addr) == 0) {
         fprintf(stderr,"ERROR: INVALID IP ADDRESS: %s\n",
-                addr);
+                addr ? addr : "(null)");
+        return -1;
+    }
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr,"ERROR: INVALID PORT: %d\n", port);
         return -1;
     }
 
     memset(&ifr,0,sizeof(ifr));
     memset(interface_name,0,sizeof(interface_name));
 
-    fprintf(stderr,"socket_udp_open: interface:%s", iface);
+    fprintf(stderr,"socket_udp_open: interface:%s\n", iface ? iface : "(null)");
 
-    snprintf(interface_name, UDP_MAX_IFNAME-1, "%s", iface);
-    retcode = inet_aton(addr, &ip_addr);
-    if (!retcode) {
-        return -1;
-    }
+    snprintf(interface_name, UDP_MAX_IFNAME-1, "%s", iface ? iface : "lo");
 
-    if (!strcmp(inet_ntoa(ip_addr), "127.0.0.1")) {
-        strncpy(interface_name, "lo", UDP_MAX_IFNAME-1);
+    if (ip_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+        snprintf(interface_name, UDP_MAX_IFNAME-1, "lo");
     }
 
     new_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -154,9 +177,13 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
         return -1;
     }
 
+    // NOTE: on every error path below the socket is not yet in socket_table, so
+    // it has to be closed with close() (socket_udp_close() used to be called
+    // here and silently did nothing - leaking a descriptor on every retry)
+
     retcode = setsockopt(new_socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     if (retcode < 0) {
-        socket_udp_close(new_socket);
+        close(new_socket);
         return -1;
     }
 
@@ -165,39 +192,44 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
     retcode = setsockopt(new_socket, SOL_SOCKET, SO_BINDTODEVICE, (void *)&ifr, sizeof(ifr));
     if (retcode < 0) {
         fprintf(stderr,"error: unable to bind to device: %s (are you running as root?  does the device exist?)\n", interface_name);
-        socket_udp_close(new_socket);
+        close(new_socket);
         return -1;
     }
 
     if (getifaddrs(&ifaddr) == -1) {
         fprintf(stderr,"getifaddrs fail\n");
-        socket_udp_close(new_socket);
+        close(new_socket);
         return -1;
     }
 
     for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr) {
-            family = ifa->ifa_addr->sa_family;
+        if (!ifa->ifa_addr || !ifa->ifa_name) {
+            continue;
         }
+        family = ifa->ifa_addr->sa_family;
 
-        //fprintf(stderr,"interface: %s  interface: %s\n", ifa->ifa_name, interface_name);
         if ((!strcasecmp(ifa->ifa_name, interface_name)) && (family == AF_INET)) {
-            s = getnameinfo(ifa->ifa_addr, (family == AF_INET) ? sizeof(struct sockaddr_in) :
-                            sizeof(struct sockaddr_in6),
+            s = getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in),
                             host, NI_MAXHOST, NULL,
                             0, NI_NUMERICHOST);
+            if (s != 0) {
+                host[0] = '\0';
+            }
             break;
         }
     }
     freeifaddrs(ifaddr);
-    inet_aton(host, &interface_address);
+    if (host[0] == '\0' || inet_aton(host, &interface_address) == 0) {
+        // no ipv4 address on the interface - let the kernel pick
+        interface_address.s_addr = htonl(INADDR_ANY);
+    }
 
     local_addr.sin_family = AF_INET;
     if (flags == UDP_FLAG_INPUT) {
         fprintf(stderr,"status: setting receiver socket size to: %d\n", size);
         retcode = setsockopt(new_socket, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
         if (retcode < 0) {
-            socket_udp_close(new_socket);
+            close(new_socket);
             return -1;
         }
         local_addr.sin_port = htons(port);
@@ -208,30 +240,28 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
         fprintf(stderr,"status: setting output socket size to: %d\n", size);
         retcode = setsockopt(new_socket, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
         if (retcode < 0) {
-            socket_udp_close(new_socket);
+            close(new_socket);
             return -1;
         }
         local_addr.sin_addr.s_addr = interface_address.s_addr;
-        local_addr.sin_port = htons(INADDR_ANY);
+        local_addr.sin_port = htons(0);
     }
 
     fprintf(stderr,"status: binding to local address\n");
     retcode = bind(new_socket, (struct sockaddr *)&local_addr, sizeof(local_addr));
     if (retcode < 0) {
-        socket_udp_close(new_socket);
-
+        fprintf(stderr,"error: unable to bind to %s:%d (%s)\n", addr, port, strerror(errno));
+        close(new_socket);
         return -1;
     }
 
     fprintf(stderr,"status: mcast flag is: %d\n", mcast);
 
+    pthread_mutex_lock(&socket_table_lock);
     if (mcast && flags == UDP_FLAG_OUTPUT) {
-        struct in_addr my_interface;
         uint8_t local_ttl;
 
         fprintf(stderr,"status: interface is defined as output: ttl:%d\n", ttl);
-        memset(&my_interface, 0, sizeof(my_interface));
-        memset((void*)&multicastreq, 0, sizeof(multicastreq));
         if (ttl > 32) {
             ttl = 32;
         }
@@ -239,8 +269,6 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
             ttl = 0;
         }
         local_ttl = (uint8_t)ttl;
-
-        multicastreq.imr_multiaddr.s_addr = interface_address.s_addr;
 
         setsockopt(new_socket, IPPROTO_IP, IP_MULTICAST_TTL, &local_ttl, sizeof(local_ttl));
         setsockopt(new_socket, IPPROTO_IP, IP_MULTICAST_IF, (char*)&interface_address, sizeof(interface_address));
@@ -250,32 +278,43 @@ int socket_udp_open(const char *iface, const char *addr, int port, int mcast, in
                 socket_table[s].unused = 0;
                 socket_table[s].udp_socket = new_socket;
                 socket_table[s].mcast = 0;   // only signal for receiver
+                registered = 1;
                 break;
             }
         }
     } else {
         fprintf(stderr,"status: interface is defined as input: %s\n", host);
         for (s = 0; s < UDP_MAX_SOCKETS; s++) {
-            fprintf(stderr,"status: checking for available receive socket(%d): %d\n", s, socket_table[s].unused);
             if (socket_table[s].unused) {
                 fprintf(stderr,"status: using socket index %d!\n", s);
                 socket_table[s].unused = 0;
                 socket_table[s].udp_socket = new_socket;
                 socket_table[s].mcast = mcast;
+                registered = 1;
                 if (mcast) {
                     socket_table[s].multicastreq.imr_interface.s_addr = interface_address.s_addr;
                     socket_table[s].multicastreq.imr_multiaddr.s_addr = ip_addr.s_addr;
 
                     fprintf(stderr,"status: Sending out IGMP JOIN request on interface: %s\n", host);
-                    setsockopt(new_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                               &socket_table[s].multicastreq,
-                               sizeof(socket_table[s].multicastreq));
+                    if (setsockopt(new_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                                   &socket_table[s].multicastreq,
+                                   sizeof(socket_table[s].multicastreq)) < 0) {
+                        fprintf(stderr,"error: IGMP JOIN failed for %s on %s (%s)\n", addr, interface_name, strerror(errno));
+                        syslog(LOG_ERR,"udpsource: IGMP JOIN failed for %s on %s (%s)\n", addr, interface_name, strerror(errno));
+                    }
                 } else {
                     fprintf(stderr,"status: unicast interface: %s\n", host);
                 }
                 break;
             }
         }
+    }
+    pthread_mutex_unlock(&socket_table_lock);
+
+    if (!registered) {
+        fprintf(stderr,"error: no free socket table entries (max %d)\n", UDP_MAX_SOCKETS);
+        close(new_socket);
+        return -1;
     }
 
     fprintf(stderr,"status: newly created socket: %d\n", new_socket);
@@ -291,24 +330,39 @@ int socket_udp_read(int udp_socket, uint8_t *buf, int size)
     return (int)bytes;
 }
 
-int socket_udp_ready(int udp_socket, int timeout, fd_set *sockset)
+int socket_udp_read_nowait(int udp_socket, uint8_t *buf, int size)
 {
+    ssize_t bytes;
+
+    bytes = recvfrom(udp_socket, (void*)buf, size, MSG_DONTWAIT, NULL, NULL);
+
+    return (int)bytes;
+}
+
+// returns >0 if data is ready, 0 on timeout, -1 on error
+// (poll() instead of select(): FD_SET() on a descriptor >= FD_SETSIZE (1024)
+//  writes past the end of the fd_set on the stack)
+int socket_udp_ready(int udp_socket, int timeout)
+{
+    struct pollfd pfd;
     int retcode;
-    int largest_socket;
-    struct timeval tdata;
 
-    FD_ZERO(sockset);
-    FD_SET(udp_socket, sockset);
+    if (udp_socket < 0) {
+        return -1;
+    }
+    pfd.fd = udp_socket;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
 
-    largest_socket = udp_socket;
-    tdata.tv_sec = timeout / 1000;
-    tdata.tv_usec = 1000 * (timeout % 1000);
-
-    retcode = select(largest_socket + 1,
-                     sockset, NULL, NULL,
-                     &tdata);
+    retcode = poll(&pfd, 1, timeout);
     if (retcode < 0) {
-        FD_ZERO(sockset);
+        if (errno == EINTR) {
+            return 0;
+        }
+        return -1;
+    }
+    if (retcode > 0 && !(pfd.revents & POLLIN)) {
+        // POLLERR/POLLNVAL without data
         return -1;
     }
     return retcode;

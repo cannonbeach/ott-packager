@@ -24,13 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <semaphore.h>
-#include <malloc.h>
 
 #include "dataqueue.h"
-#include "mempool.h"
-
-#define MAX_QUEUE_ENTRIES  16384
 
 typedef struct _dataqueue_node_struct
 {
@@ -39,31 +34,34 @@ typedef struct _dataqueue_node_struct
     dataqueue_message_struct       *message;
 } dataqueue_node_struct;
 
+// note: the previous version also created a 16384 entry memory pool per queue
+// that was never used (the nodes are malloc()ed), that wasted ~0.5MB per queue
+// and its destruction triggered a double free in memory_destroy()
 typedef struct _queue_struct
 {
     int                            count;
     dataqueue_node_struct          *tail;
     dataqueue_node_struct          *head;
-    pthread_mutex_t                *reflock;
-    void                           *pool;
+    pthread_mutex_t                reflock;
 } queue_struct;
+
+static void dataqueue_free_nodes(queue_struct *message_queue)
+{
+    dataqueue_node_struct *node = message_queue->head;
+
+    while (node) {
+        dataqueue_node_struct *next = node->next;
+        free(node);
+        node = next;
+    }
+    message_queue->head = NULL;
+    message_queue->tail = NULL;
+    message_queue->count = 0;
+}
 
 int dataqueue_count(void *queue)
 {
-    int count;
-    queue_struct *message_queue = (queue_struct *)queue;
-
-    if (!message_queue) {
-        return -1;
-    }
-
-    if (message_queue->reflock) {
-        pthread_mutex_lock(message_queue->reflock);
-        count = message_queue->count;
-        pthread_mutex_unlock(message_queue->reflock);
-        return count;
-    }
-    return -1;
+    return dataqueue_get_size(queue);
 }
 
 int dataqueue_reset(void *queue)
@@ -74,33 +72,26 @@ int dataqueue_reset(void *queue)
         return -1;
     }
 
-    if (message_queue->reflock) {
-        pthread_mutex_lock(message_queue->reflock);
-        message_queue->count = 0;
-        message_queue->head = NULL;
-        message_queue->tail = NULL;
-        memory_reset(message_queue->pool);
-        pthread_mutex_unlock(message_queue->reflock);
-        return 0;
-    }
+    // the messages themselves are owned by the caller
+    pthread_mutex_lock(&message_queue->reflock);
+    dataqueue_free_nodes(message_queue);
+    pthread_mutex_unlock(&message_queue->reflock);
 
-    return -1;
+    return 0;
 }
 
 void *dataqueue_create(void)
 {
-    queue_struct *message_queue = (queue_struct *)malloc(sizeof(queue_struct));
+    queue_struct *message_queue = (queue_struct *)calloc(1, sizeof(queue_struct));
 
     if (!message_queue) {
         return NULL;
     }
 
-    memset(message_queue, 0, sizeof(queue_struct));
-
-    message_queue->pool = memory_create(MAX_QUEUE_ENTRIES, sizeof(dataqueue_node_struct));
-    message_queue->count = 0;
-    message_queue->reflock = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
-    pthread_mutex_init(message_queue->reflock, NULL);
+    if (pthread_mutex_init(&message_queue->reflock, NULL) != 0) {
+        free(message_queue);
+        return NULL;
+    }
 
     return message_queue;
 }
@@ -112,10 +103,9 @@ int dataqueue_destroy(void *queue)
         return -1;
     }
 
-    pthread_mutex_destroy(message_queue->reflock);
-    free(message_queue->reflock);
-    message_queue->reflock = NULL;
-    memory_destroy(message_queue->pool);
+    // release the queue nodes that are left, the messages are owned by the caller
+    dataqueue_free_nodes(message_queue);
+    pthread_mutex_destroy(&message_queue->reflock);
     free(message_queue);
 
     return 0;
@@ -129,9 +119,9 @@ int dataqueue_get_size(void *queue)
     if (!message_queue) {
         return -1;
     }
-    pthread_mutex_lock(message_queue->reflock);
+    pthread_mutex_lock(&message_queue->reflock);
     got_size = message_queue->count;
-    pthread_mutex_unlock(message_queue->reflock);
+    pthread_mutex_unlock(&message_queue->reflock);
 
     return got_size;
 }
@@ -140,33 +130,28 @@ int dataqueue_put_back(void *queue, dataqueue_message_struct *message)
 {
     queue_struct *message_queue = (queue_struct *)queue;
     dataqueue_node_struct *new_node;
-    //dataqueue_node_struct *new_node = (dataqueue_node_struct *)memory_take(message_queue->pool, 0xdeadface);
 
     if (!message_queue) {
         return -1;
     }
 
     new_node = (dataqueue_node_struct*)malloc(sizeof(dataqueue_node_struct));
-
     if (!new_node) {
         return -1;
     }
+    new_node->message = message;
+    new_node->next = NULL;
 
-    pthread_mutex_lock(message_queue->reflock);
+    pthread_mutex_lock(&message_queue->reflock);
+    new_node->prev = message_queue->tail;
     if (message_queue->tail) {
         message_queue->tail->next = new_node;
-        new_node->prev = message_queue->tail;
-        new_node->next = NULL;
-        new_node->message = message;
-        message_queue->tail = new_node;
     } else {
-        new_node->next = NULL;
-        new_node->prev = NULL;
-        new_node->message = message;
-        message_queue->head = message_queue->tail = new_node;
+        message_queue->head = new_node;
     }
+    message_queue->tail = new_node;
     message_queue->count++;
-    pthread_mutex_unlock(message_queue->reflock);
+    pthread_mutex_unlock(&message_queue->reflock);
 
     return 0;
 }
@@ -181,26 +166,22 @@ int dataqueue_put_front(void *queue, dataqueue_message_struct *message)
     }
 
     new_node = (dataqueue_node_struct*)malloc(sizeof(dataqueue_node_struct));
-    //new_node = (dataqueue_node_struct *)memory_take(message_queue->pool, 0xdeadface);
     if (!new_node) {
         return -1;
     }
+    new_node->message = message;
+    new_node->prev = NULL;
 
-    pthread_mutex_lock(message_queue->reflock);
+    pthread_mutex_lock(&message_queue->reflock);
+    new_node->next = message_queue->head;
     if (message_queue->head) {
         message_queue->head->prev = new_node;
-        new_node->next = message_queue->head;
-        new_node->prev = NULL;
-        new_node->message = message;
-        message_queue->head = new_node;
     } else {
-        new_node->prev = NULL;
-        new_node->next = NULL;
-        new_node->message = message;
-        message_queue->head = message_queue->tail = new_node;
+        message_queue->tail = new_node;
     }
+    message_queue->head = new_node;
     message_queue->count++;
-    pthread_mutex_unlock(message_queue->reflock);
+    pthread_mutex_unlock(&message_queue->reflock);
 
     return 0;
 }
@@ -209,13 +190,13 @@ dataqueue_message_struct *dataqueue_take_back(void *queue)
 {
     queue_struct *message_queue = (queue_struct *)queue;
     dataqueue_node_struct *current_node = NULL;
-    dataqueue_message_struct *return_message;
+    dataqueue_message_struct *return_message = NULL;
 
     if (!message_queue) {
         return NULL;
     }
 
-    pthread_mutex_lock(message_queue->reflock);
+    pthread_mutex_lock(&message_queue->reflock);
     if (message_queue->tail) {
         current_node = message_queue->tail;
         message_queue->tail = current_node->prev;
@@ -224,30 +205,27 @@ dataqueue_message_struct *dataqueue_take_back(void *queue)
         } else {
             message_queue->head = NULL;
         }
-        current_node->prev = NULL;
         message_queue->count--;
         return_message = current_node->message;
-        //memory_return(message_queue->pool, current_node);
-        free(current_node);
-        pthread_mutex_unlock(message_queue->reflock);
-        return return_message;
     }
-    pthread_mutex_unlock(message_queue->reflock);
+    pthread_mutex_unlock(&message_queue->reflock);
 
-    return NULL;
+    free(current_node);
+
+    return return_message;
 }
 
 dataqueue_message_struct *dataqueue_take_front(void *queue)
 {
     queue_struct *message_queue = (queue_struct *)queue;
     dataqueue_node_struct *current_node = NULL;
-    dataqueue_message_struct *return_message;
+    dataqueue_message_struct *return_message = NULL;
 
     if (!message_queue) {
         return NULL;
     }
 
-    pthread_mutex_lock(message_queue->reflock);
+    pthread_mutex_lock(&message_queue->reflock);
     if (message_queue->head) {
         current_node = message_queue->head;
         message_queue->head = current_node->next;
@@ -256,15 +234,12 @@ dataqueue_message_struct *dataqueue_take_front(void *queue)
         } else {
             message_queue->tail = NULL;
         }
-        current_node->next = NULL;
         message_queue->count--;
         return_message = current_node->message;
-        //memory_return(message_queue->pool, current_node);
-        free(current_node);
-        pthread_mutex_unlock(message_queue->reflock);
-        return return_message;
     }
-    pthread_mutex_unlock(message_queue->reflock);
+    pthread_mutex_unlock(&message_queue->reflock);
 
-    return NULL;
+    free(current_node);
+
+    return return_message;
 }

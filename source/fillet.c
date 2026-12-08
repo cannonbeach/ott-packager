@@ -40,6 +40,8 @@
 #include <syslog.h>
 #include <arpa/inet.h>
 #include <execinfo.h>
+#include <stdatomic.h>
+#include "curl.h"
 #include "fillet.h"
 #include "fgetopt.h"
 #include "dataqueue.h"
@@ -65,12 +67,19 @@
 static int calculated_mux_rate = 0;
 static error_struct error_data[MAX_ERROR_SIZE];
 static int64_t error_count = 0;
-static int video_synchronizer_entries = 0;
-static int audio_synchronizer_entries = 0;
+// these are shared between the udp receive threads, the transcoder threads,
+// the frame sync thread and main, so they need to be atomic
+static atomic_int video_synchronizer_entries = 0;
+static atomic_int audio_synchronizer_entries = 0;
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
-static int quit_sync_thread = 0;
-static int sync_thread_running = 0;
+static atomic_int quit_sync_thread = 0;
+static atomic_int sync_thread_running = 0;
+static atomic_int shutdown_sync_thread = 0;
 static pthread_t frame_sync_thread_id;
+static int frame_sync_thread_started = 0;  // only touched by main
+#if defined(ENABLE_TRANSCODE)
+static int transcode_threads_started = 0;  // only touched by main/create/destroy
+#endif
 static int enable_verbose = 0;
 static int enable_transcode = 0;
 static int enable_scte35 = 0;
@@ -132,96 +141,154 @@ static struct option long_options[] = {
      {0, 0, 0, 0}
 };
 
+#define MAX_TRACE 32
 void crash_handler(int sig)
 {
-#define MAX_TRACE 10
+    // only async-signal-safe calls in here: no stdio, no malloc, no exit()
+    // (backtrace() is preloaded in main so it does not need to malloc here)
     void *array[MAX_TRACE];
-    size_t size;
+    int size;
+    char msg[32] = "Error: signal ";
+    int len = 14;
+    char digits[12];
+    int nd = 0;
+    unsigned int value = (unsigned int)sig;
+    ssize_t w;
 
+    do {
+        digits[nd++] = (char)('0' + (value % 10));
+        value /= 10;
+    } while (value && nd < (int)sizeof(digits));
+    while (nd > 0 && len < (int)sizeof(msg) - 3) {
+        msg[len++] = digits[--nd];
+    }
+    msg[len++] = ':';
+    msg[len++] = '\n';
+    w = write(STDERR_FILENO, msg, (size_t)len);
+    (void)w;
     size = backtrace(array, MAX_TRACE);
-
-    fprintf(stderr, "Error: signal %d:\n", sig);
     backtrace_symbols_fd(array, size, STDERR_FILENO);
 
-    exit(1);
+    _exit(1);
 }
 
 #if defined(ENABLE_TRANSCODE)
+static int destroy_transvideo_core(fillet_app_struct *core);
+
 static int create_transvideo_core(fillet_app_struct *core)
 {
     int i;
 
-    core->transvideo = (transvideo_internal_struct*)malloc(sizeof(transvideo_internal_struct));
-    core->preparevideo = (preparevideo_internal_struct*)malloc(sizeof(preparevideo_internal_struct));
-    core->encodevideo = (encodevideo_internal_struct*)malloc(sizeof(encodevideo_internal_struct));
-    core->monitorvideo = (monitorvideo_internal_struct*)malloc(sizeof(monitorvideo_internal_struct));
-    core->scalevideo = (scalevideo_internal_struct*)malloc(sizeof(scalevideo_internal_struct));
+    core->transvideo = (transvideo_internal_struct*)calloc(1, sizeof(transvideo_internal_struct));
+    core->preparevideo = (preparevideo_internal_struct*)calloc(1, sizeof(preparevideo_internal_struct));
+    core->encodevideo = (encodevideo_internal_struct*)calloc(1, sizeof(encodevideo_internal_struct));
+    core->monitorvideo = (monitorvideo_internal_struct*)calloc(1, sizeof(monitorvideo_internal_struct));
+    core->scalevideo = (scalevideo_internal_struct*)calloc(1, sizeof(scalevideo_internal_struct));
+    if (!core->transvideo || !core->preparevideo || !core->encodevideo || !core->monitorvideo || !core->scalevideo) {
+        goto _create_transvideo_fail;
+    }
 
     core->transvideo->input_queue = (void*)dataqueue_create();
     core->monitorvideo->input_queue = (void*)dataqueue_create();
     core->preparevideo->input_queue = (void*)dataqueue_create();
+    if (!core->transvideo->input_queue || !core->monitorvideo->input_queue || !core->preparevideo->input_queue) {
+        goto _create_transvideo_fail;
+    }
 
     for (i = 0; i < MAX_AUDIO_SOURCES; i++) {
-        core->transaudio[i] = (transaudio_internal_struct*)malloc(sizeof(transaudio_internal_struct));
+        core->transaudio[i] = (transaudio_internal_struct*)calloc(1, sizeof(transaudio_internal_struct));
+        core->monitoraudio[i] = (monitoraudio_internal_struct*)calloc(1, sizeof(monitoraudio_internal_struct));
+        core->encodeaudio[i] = (encodeaudio_internal_struct*)calloc(1, sizeof(encodeaudio_internal_struct));
+        if (!core->transaudio[i] || !core->monitoraudio[i] || !core->encodeaudio[i]) {
+            goto _create_transvideo_fail;
+        }
         core->transaudio[i]->input_queue = (void*)dataqueue_create();
-        core->monitoraudio[i] = (monitoraudio_internal_struct*)malloc(sizeof(monitoraudio_internal_struct));
         core->monitoraudio[i]->input_queue = (void*)dataqueue_create();
-        core->encodeaudio[i] = (encodeaudio_internal_struct*)malloc(sizeof(encodeaudio_internal_struct));
         core->encodeaudio[i]->input_queue = (void*)dataqueue_create();
+        if (!core->transaudio[i]->input_queue || !core->monitoraudio[i]->input_queue || !core->encodeaudio[i]->input_queue) {
+            goto _create_transvideo_fail;
+        }
     }
 
     for (i = 0; i < MAX_TRANS_OUTPUTS; i++) {
         core->encodevideo->input_queue[i] = (void*)dataqueue_create();
+        if (!core->encodevideo->input_queue[i]) {
+            goto _create_transvideo_fail;
+        }
     }
     core->encodevideo->thumbnail_queue = (void*)dataqueue_create();
     core->scalevideo->input_queue = (void*)dataqueue_create();
+    if (!core->encodevideo->thumbnail_queue || !core->scalevideo->input_queue) {
+        goto _create_transvideo_fail;
+    }
 
     start_video_transcode_threads(core);
     start_audio_transcode_threads(core);
+    transcode_threads_started = 1;
 
     return 0;
+
+_create_transvideo_fail:
+    fprintf(stderr,"FILLET: ERROR: unable to allocate transcoder resources\n");
+    destroy_transvideo_core(core);
+    return -1;
 }
 
 static int destroy_transvideo_core(fillet_app_struct *core)
 {
     int i;
 
-    stop_video_transcode_threads(core);
-    stop_audio_transcode_threads(core);
+    // the stop functions join the threads, only do that if they were started
+    if (transcode_threads_started) {
+        stop_video_transcode_threads(core);
+        stop_audio_transcode_threads(core);
+        transcode_threads_started = 0;
+    }
 
-    for (i = 0; i < MAX_TRANS_OUTPUTS; i++) {
-        dataqueue_destroy(core->encodevideo->input_queue[i]);
-        core->encodevideo->input_queue[i] = NULL;
+    if (core->encodevideo) {
+        for (i = 0; i < MAX_TRANS_OUTPUTS; i++) {
+            dataqueue_destroy(core->encodevideo->input_queue[i]);
+            core->encodevideo->input_queue[i] = NULL;
+        }
+        dataqueue_destroy(core->encodevideo->thumbnail_queue);
+        core->encodevideo->thumbnail_queue = NULL;
     }
-    dataqueue_destroy(core->scalevideo->input_queue);
+    if (core->scalevideo) {
+        dataqueue_destroy(core->scalevideo->input_queue);
+        core->scalevideo->input_queue = NULL;
+    }
     for (i = 0; i < MAX_AUDIO_SOURCES; i++) {
-        dataqueue_destroy(core->transaudio[i]->input_queue);
-        core->transaudio[i]->input_queue = NULL;
-        free(core->transaudio[i]);
-        core->transaudio[i] = NULL;
-        dataqueue_destroy(core->monitoraudio[i]->input_queue);
-        core->monitoraudio[i]->input_queue = NULL;
-        free(core->monitoraudio[i]);
-        core->monitoraudio[i] = NULL;
-        dataqueue_destroy(core->encodeaudio[i]->input_queue);
-        core->encodeaudio[i]->input_queue = NULL;
-        free(core->encodeaudio[i]);
-        core->encodeaudio[i] = NULL;
+        if (core->transaudio[i]) {
+            dataqueue_destroy(core->transaudio[i]->input_queue);
+            free(core->transaudio[i]);
+            core->transaudio[i] = NULL;
+        }
+        if (core->monitoraudio[i]) {
+            dataqueue_destroy(core->monitoraudio[i]->input_queue);
+            free(core->monitoraudio[i]);
+            core->monitoraudio[i] = NULL;
+        }
+        if (core->encodeaudio[i]) {
+            dataqueue_destroy(core->encodeaudio[i]->input_queue);
+            free(core->encodeaudio[i]);
+            core->encodeaudio[i] = NULL;
+        }
     }
-    dataqueue_destroy(core->encodevideo->thumbnail_queue);
-    core->encodevideo->thumbnail_queue = NULL;
-    dataqueue_destroy(core->preparevideo->input_queue);
-    core->preparevideo->input_queue = NULL;
-    dataqueue_destroy(core->monitorvideo->input_queue);
-    core->monitorvideo->input_queue = NULL;
-    dataqueue_destroy(core->transvideo->input_queue);
-    core->transvideo->input_queue = NULL;
-    free(core->preparevideo);
-    core->preparevideo = NULL;
-    free(core->monitorvideo);
-    core->monitorvideo = NULL;
-    free(core->transvideo);
-    core->transvideo = NULL;
+    if (core->preparevideo) {
+        dataqueue_destroy(core->preparevideo->input_queue);
+        free(core->preparevideo);
+        core->preparevideo = NULL;
+    }
+    if (core->monitorvideo) {
+        dataqueue_destroy(core->monitorvideo->input_queue);
+        free(core->monitorvideo);
+        core->monitorvideo = NULL;
+    }
+    if (core->transvideo) {
+        dataqueue_destroy(core->transvideo->input_queue);
+        free(core->transvideo);
+        core->transvideo = NULL;
+    }
     free(core->scalevideo);
     core->scalevideo = NULL;
     free(core->encodevideo);
@@ -245,59 +312,51 @@ static int destroy_fillet_core(fillet_app_struct *core)
     destroy_transvideo_core(core);
 #endif
 
-#if defined(ENABLE_TRANSCODE)
-    if (core->transcode_enabled) {
-        num_video_sources = core->cd->num_outputs;
-    } else {
-        num_video_sources = core->active_video_sources;
-    }
-#else
-    num_video_sources = core->active_video_sources;
-#endif
+    // the stream arrays were allocated with these counts in create_fillet_core
     num_video_sources = core->active_video_sources;
     num_audio_sources = core->active_audio_sources;
 
-    for (current_source = 0; current_source < num_video_sources; current_source++) {
-        video_stream_struct *vstream;
+    if (core->source_video_stream) {
+        for (current_source = 0; current_source < num_video_sources; current_source++) {
+            video_stream_struct *vstream;
 
-        vstream = (video_stream_struct*)core->source_video_stream[current_source].video_stream;
-        if (vstream->video_queue) {
-            dataqueue_destroy(vstream->video_queue);
-            vstream->video_queue = NULL;
+            vstream = (video_stream_struct*)core->source_video_stream[current_source].video_stream;
+            if (vstream) {
+                dataqueue_destroy(vstream->video_queue);
+                vstream->video_queue = NULL;
+            }
+            free(core->source_video_stream[current_source].video_stream);
+            core->source_video_stream[current_source].video_stream = NULL;
         }
-        free(core->source_video_stream[current_source].video_stream);
-        core->source_video_stream[current_source].video_stream = NULL;
+        free(core->source_video_stream);
+        core->source_video_stream = NULL;
     }
 
-    for (current_source = 0; current_source < num_audio_sources; current_source++) {
-        audio_stream_struct *astream;
+    if (core->source_audio_stream) {
+        for (current_source = 0; current_source < num_audio_sources; current_source++) {
+            audio_stream_struct *astream;
 
-        astream = (audio_stream_struct*)core->source_audio_stream[current_source].audio_stream;
-        if (astream->audio_queue) {
-            dataqueue_destroy(astream->audio_queue);
-            astream->audio_queue = NULL;
+            astream = (audio_stream_struct*)core->source_audio_stream[current_source].audio_stream;
+            if (astream) {
+                dataqueue_destroy(astream->audio_queue);
+                astream->audio_queue = NULL;
+            }
+            free(core->source_audio_stream[current_source].audio_stream);
+            core->source_audio_stream[current_source].audio_stream = NULL;
         }
-
-        free(core->source_audio_stream[current_source].audio_stream);
-        core->source_audio_stream[current_source].audio_stream = NULL;
+        free(core->source_audio_stream);
+        core->source_audio_stream = NULL;
     }
 
-    if (core->event_queue) {
-        dataqueue_destroy(core->event_queue);
-        core->event_queue = NULL;
-    }
-    if (core->webdav_queue) {
-        dataqueue_destroy(core->webdav_queue);
-        core->webdav_queue = NULL;
-    }
-    if (core->signal_queue) {
-        dataqueue_destroy(core->signal_queue);
-        core->signal_queue = NULL;
-    }
-    if (core->scte35_queue) {
-        dataqueue_destroy(core->scte35_queue);
-        core->scte35_queue = NULL;
-    }
+    dataqueue_destroy(core->event_queue);
+    core->event_queue = NULL;
+    dataqueue_destroy(core->webdav_queue);
+    core->webdav_queue = NULL;
+    dataqueue_destroy(core->signal_queue);
+    core->signal_queue = NULL;
+    dataqueue_destroy(core->scte35_queue);
+    core->scte35_queue = NULL;
+
     memory_destroy(core->fillet_msg_pool);
     memory_destroy(core->frame_msg_pool);
     memory_destroy(core->compressed_video_pool);
@@ -316,23 +375,36 @@ static fillet_app_struct *create_fillet_core(config_options_struct *cd, int num_
     fillet_app_struct *core;
     int current_source;
 
-    core = (fillet_app_struct*)malloc(sizeof(fillet_app_struct));
+    if (num_video_sources <= 0 || num_audio_sources <= 0) {
+        return NULL;
+    }
+
+    // calloc: a lot of the state in here (scte35, info, frame arrays, timing flags)
+    // is read before it is explicitly assigned
+    core = (fillet_app_struct*)calloc(1, sizeof(fillet_app_struct));
     if (!core) {
         return NULL;
     }
 
     core->active_video_sources = num_video_sources;
     core->active_audio_sources = num_audio_sources;
+    // the muxer uses this for the number of video renditions when not transcoding
+    // (it was never set, so the fMP4/DASH master manifests of a repackage service
+    // listed no video and the restart state did not keep the segment numbers)
+    core->num_sources = num_video_sources;
     core->cd = cd;
-    core->source_video_stream = (source_stream_struct*)malloc(sizeof(source_stream_struct)*num_video_sources);
-    core->source_audio_stream = (source_stream_struct*)malloc(sizeof(source_stream_struct)*num_audio_sources);
+    core->source_video_stream = (source_stream_struct*)calloc((size_t)num_video_sources, sizeof(source_stream_struct));
+    core->source_audio_stream = (source_stream_struct*)calloc((size_t)num_audio_sources, sizeof(source_stream_struct));
+    if (!core->source_video_stream || !core->source_audio_stream) {
+        goto _fillet_create_fail;
+    }
     core->event_queue = (void*)dataqueue_create();
     core->webdav_queue = (void*)dataqueue_create();
     core->signal_queue = (void*)dataqueue_create();
     core->scte35_queue = (void*)dataqueue_create();
-
-    memset(core->source_video_stream, 0, sizeof(source_stream_struct)*num_video_sources);
-    memset(core->source_audio_stream, 0, sizeof(source_stream_struct)*num_audio_sources);
+    if (!core->event_queue || !core->webdav_queue || !core->signal_queue || !core->scte35_queue) {
+        goto _fillet_create_fail;
+    }
 
 #if defined(ENABLE_TRANSCODE)
     // pre-allocate these for the transcode
@@ -354,6 +426,11 @@ static fillet_app_struct *create_fillet_core(config_options_struct *cd, int num_
     core->scte35_pool = memory_create(MAX_VIDEO_COMPRESSED_BUFFERS, 0);
     core->raw_video_pool = memory_create(MAX_VIDEO_RAW_BUFFERS, 0);
     core->raw_audio_pool = memory_create(MAX_AUDIO_RAW_BUFFERS, 0);
+    if (!core->fillet_msg_pool || !core->frame_msg_pool ||
+        !core->compressed_video_pool || !core->compressed_audio_pool ||
+        !core->scte35_pool || !core->raw_video_pool || !core->raw_audio_pool) {
+        goto _fillet_create_fail;
+    }
 
     core->video_receive_time_set = 0;
     core->video_decode_time_set = 0;
@@ -363,46 +440,117 @@ static fillet_app_struct *create_fillet_core(config_options_struct *cd, int num_
     for (current_source = 0; current_source < num_video_sources; current_source++) {
         video_stream_struct *vstream;
 
-        core->source_video_stream[current_source].video_stream = (video_stream_struct*)malloc(sizeof(video_stream_struct));
-        if (!core->source_video_stream[current_source].video_stream) {
+        vstream = (video_stream_struct*)calloc(1, sizeof(video_stream_struct));
+        if (!vstream) {
             goto _fillet_create_fail;
         }
-
-        vstream = (video_stream_struct*)core->source_video_stream[current_source].video_stream;
-        memset(vstream, 0, sizeof(video_stream_struct));
+        core->source_video_stream[current_source].video_stream = vstream;
         vstream->last_timestamp_pts = -1;
         vstream->last_timestamp_dts = -1;
         vstream->video_queue = (void*)dataqueue_create();
+        if (!vstream->video_queue) {
+            goto _fillet_create_fail;
+        }
     }
 
     for (current_source = 0; current_source < num_audio_sources; current_source++) {
         audio_stream_struct *astream;
 
-        core->source_audio_stream[current_source].audio_stream = (audio_stream_struct*)malloc(sizeof(audio_stream_struct));
-        if (!core->source_audio_stream[current_source].audio_stream) {
+        astream = (audio_stream_struct*)calloc(1, sizeof(audio_stream_struct));
+        if (!astream) {
             goto _fillet_create_fail;
         }
-
-        astream = (audio_stream_struct*)core->source_audio_stream[current_source].audio_stream;
-        memset(astream, 0, sizeof(audio_stream_struct));
+        core->source_audio_stream[current_source].audio_stream = astream;
         astream->audio_queue = (void*)dataqueue_create();
+        if (!astream->audio_queue) {
+            goto _fillet_create_fail;
+        }
         astream->last_timestamp_pts = -1;
     }
 
 #if defined(ENABLE_TRANSCODE)
-    create_transvideo_core(core);
+    if (create_transvideo_core(core) < 0) {
+        goto _fillet_create_fail;
+    }
 #endif
 
     return core;
 
 _fillet_create_fail:
-
-#if defined(ENABLE_TRANSCODE)
-    destroy_transvideo_core(core);
-#endif
+    // destroy_fillet_core() copes with a partially constructed core
+    // (the old code called destroy_transvideo_core() twice here and then
+    // dereferenced the NULL stream pointers)
     destroy_fillet_core(core);
 
     return NULL;
+}
+
+// Parse "ip:port,ip:port,..." into list[] (at most max entries).
+// The old inline parsers wrote into fixed 32 byte stack buffers without any
+// bounds check (stack overflow from the command line / web ui config) and did
+// not clear them between entries, so a shorter second address inherited the
+// tail of the first one.
+static int parse_ip_list(const char *arg, ip_config_struct *list, int max)
+{
+    const char *entry = arg;
+    int count = 0;
+
+    while (entry && *entry) {
+        const char *comma = strchr(entry, ',');
+        size_t len = comma ? (size_t)(comma - entry) : strlen(entry);
+        const char *colon = memchr(entry, ':', len);
+        size_t iplen;
+        char portstr[16];
+        size_t portlen;
+        char *endp = NULL;
+        long port;
+        struct in_addr addr;
+
+        if (count >= max) {
+            fprintf(stderr,"ERROR: TOO MANY SOURCE ADDRESSES (MAX %d)\n", max);
+            return -1;
+        }
+        if (!colon) {
+            fprintf(stderr,"ERROR: MISSING PORT IN SOURCE ADDRESS: %.*s\n", (int)len, entry);
+            return -1;
+        }
+        iplen = (size_t)(colon - entry);
+        portlen = len - iplen - 1;
+        if (iplen == 0 || iplen >= sizeof(list[count].active_ip)) {
+            fprintf(stderr,"ERROR: INVALID IP ADDRESS LENGTH: %.*s\n", (int)len, entry);
+            return -1;
+        }
+        if (portlen == 0 || portlen >= sizeof(portstr)) {
+            fprintf(stderr,"ERROR: INVALID PORT: %.*s\n", (int)len, entry);
+            return -1;
+        }
+        memset(list[count].active_ip, 0, sizeof(list[count].active_ip));
+        memcpy(list[count].active_ip, entry, iplen);
+        memcpy(portstr, colon + 1, portlen);
+        portstr[portlen] = '\0';
+        port = strtol(portstr, &endp, 10);
+        if (!endp || *endp != '\0' || port <= 0 || port >= 65535) {
+            fprintf(stderr,"ERROR: INVALID PORT SELECTED: %s\n", portstr);
+            return -1;
+        }
+        list[count].active_port = (int)port;
+        if (inet_aton(list[count].active_ip, &addr) == 0) {
+            fprintf(stderr,"ERROR: INVALID IP ADDRESS: %s\n", list[count].active_ip);
+            return -1;
+        }
+        fprintf(stderr,"STATUS: Source %d IP: %s:%d\n",
+                count,
+                list[count].active_ip,
+                list[count].active_port);
+        count++;
+        entry = comma ? comma + 1 : NULL;
+    }
+
+    if (count == 0) {
+        fprintf(stderr,"ERROR: NO SOURCE ADDRESS PROVIDED\n");
+        return -1;
+    }
+    return count;
 }
 
 static int parse_input_options(int argc, char **argv)
@@ -624,6 +772,10 @@ static int parse_input_options(int argc, char **argv)
                   memset(heightstr,0,sizeof(heightstr));
                   for (c = 0; c < optarg_len; c++) {
                       if (parsing_width) {
+                          if (outputidx >= MAX_TRANS_OUTPUTS) {
+                              fprintf(stderr,"ERROR: Exceeded number of allowed video transcoder outputs (resolution parsing)\n");
+                              return -1;
+                          }
                           if (optarg[c] != 'x' && optarg[c] != '\0') {
                               widthstr[widx++] = optarg[c];
                               if (widx >= MAX_STR_SIZE) {
@@ -644,12 +796,9 @@ static int parse_input_options(int argc, char **argv)
                           }
 
                           if (optarg[c] == ',' || optarg[c] == '\0' || c == optarg_len - 1) {
+                              // (the old check ran after the increment and rejected a full ladder of MAX_TRANS_OUTPUTS)
                               config_data.transvideo_info[outputidx].height = atoi(heightstr);
                               outputidx++;
-                              if (outputidx >= MAX_TRANS_OUTPUTS) {
-                                  fprintf(stderr,"ERROR: Exceeded number of allowed video transcoder outputs (resolution parsing)\n");
-                                  return -1;
-                              }
                               widx = 0;
                               hidx = 0;
                               fprintf(stderr,"STATUS: output stream(%d) resolution detected: %d x %d\n",
@@ -687,16 +836,16 @@ static int parse_input_options(int argc, char **argv)
                       }
 
                       if (optarg[c] == ',' || optarg[c] == '\0' || c == optarg_len - 1) {
+                          if (outputidx >= MAX_TRANS_OUTPUTS) {
+                              fprintf(stderr,"ERROR: Exceeded number of allowed video transcoder outputs (bitrate parsing)\n");
+                              return -1;
+                          }
                           config_data.transvideo_info[outputidx].video_bitrate = atoi(bitratestr);
                           if (config_data.transvideo_info[outputidx].video_bitrate <= 0) {
                               fprintf(stderr,"ERROR: Invalid video bitrate specified\n");
                               return -1;
                           }
                           outputidx++;
-                          if (outputidx >= MAX_TRANS_OUTPUTS) {
-                              fprintf(stderr,"ERROR: Exceeded number of allowed video transcoder outputs (bitrate parsing)\n");
-                              return -1;
-                          }
                           bidx = 0;
                           fprintf(stderr,"STATUS: output stream(%d) video bitrate: %d\n",
                                   outputidx-1,
@@ -753,16 +902,16 @@ static int parse_input_options(int argc, char **argv)
                       }
 
                       if (optarg[c] == ',' || optarg[c] == '\0' || c == optarg_len - 1) {
+                          if (outputidx >= MAX_AUDIO_SOURCES) {
+                              fprintf(stderr,"ERROR: Exceeded number of allowed audio transcoder outputs (bitrate parsing)\n");
+                              return -1;
+                          }
                           config_data.transaudio_info[outputidx].audio_bitrate = atoi(bitratestr);
                           if (config_data.transaudio_info[outputidx].audio_bitrate < 40) {
                               fprintf(stderr,"ERROR: Invalid audio bitrate specified\n");
                               return -1;
                           }
                           outputidx++;
-                          if (outputidx >= MAX_AUDIO_SOURCES) {
-                              fprintf(stderr,"ERROR: Exceeded number of allowed audio transcoder outputs (bitrate parsing)\n");
-                              return -1;
-                          }
                           bidx = 0;
                           fprintf(stderr,"STATUS: output stream(%d) audio bitrate: %d\n",
                                   outputidx-1,
@@ -788,6 +937,10 @@ static int parse_input_options(int argc, char **argv)
           case 'T':
               if (optarg) {
                   audio_streams = atoi(optarg);
+                  if (audio_streams < 1 || audio_streams > MAX_AUDIO_SOURCES) {
+                      fprintf(stderr,"ERROR: Invalid number of audio streams: %d (must be 1-%d)\n", audio_streams, MAX_AUDIO_SOURCES);
+                      return -1;
+                  }
                   fprintf(stderr,"STATUS: Limiting audio streams to: %d\n", audio_streams);
               } else {
                   fprintf(stderr,"STATUS: No audio streams specific - limiting to %d\n", audio_streams);
@@ -898,8 +1051,8 @@ static int parse_input_options(int argc, char **argv)
                   int slen;
 
                   snprintf((char*)config_data.manifest_directory,MAX_STR_SIZE-1,"%s",optarg);
-                  slen = strlen(config_data.manifest_directory)-1;
-                  if (config_data.manifest_directory[slen] == '/') {
+                  slen = (int)strlen(config_data.manifest_directory)-1;
+                  if (slen > 0 && config_data.manifest_directory[slen] == '/') {
                       config_data.manifest_directory[slen] = '\0';
                       fprintf(stderr,"STATUS: Removing trailing '/' from directory name\n");
                   }
@@ -911,150 +1064,16 @@ static int parse_input_options(int argc, char **argv)
               break;
           case 'i': // video or combined ip addresses
               if (optarg) {
-                  int l;
-                  int f;
-                  int a;
-                  int p;
-                  char current_ip[UDP_MAX_IFNAME];
-                  char current_port[UDP_MAX_IFNAME];
-                  int optlen = strlen(optarg);
-                  int parsing_port = 0;
-
-                  memset(current_ip,0,sizeof(current_ip));
-                  memset(current_port,0,sizeof(current_port));
-                  a = 0;
-                  f = 0;
-                  p = 0;
-                  for (l = 0; l < optlen; l++) {
-                      int colon = 0;
-
-                      if (optarg[l] != ',' && optarg[l] != '\0') {
-                          if (optarg[l] == ':') {
-                              parsing_port = 1;
-                              colon = 1;
-                          }
-
-                          if (parsing_port) {
-                              if (!colon) {
-                                  current_port[p] = optarg[l];
-                                  p++;
-                              }
-                          } else {
-                              current_ip[f] = optarg[l];
-                              f++;
-                          }
-                      } else {
-                          parsing_port = 0;
-                          snprintf(config_data.active_video_source[a].active_ip,UDP_MAX_IFNAME-1,"%s",current_ip);
-                          config_data.active_video_source[a].active_port = atol(current_port);
-                          fprintf(stderr,"STATUS: Source %d IP: %s:%d\n",
-                                  a,
-                                  config_data.active_video_source[a].active_ip,
-                                  config_data.active_video_source[a].active_port);
-                          f = 0;
-                          p = 0;
-                          a++;
-                      }
-                  }
-
-                  snprintf(config_data.active_video_source[a].active_ip,UDP_MAX_IFNAME-1,"%s",current_ip);
-                  config_data.active_video_source[a].active_port = atol(current_port);
-                  fprintf(stderr,"STATUS: Source %d IP: %s:%d\n",
-                          a,
-                          config_data.active_video_source[a].active_ip,
-                          config_data.active_video_source[a].active_port);
-                  a++;
-
-                  for (f = 0; f < a; f++) {
-                      struct in_addr addr;
-
-                      if (config_data.active_video_source[f].active_port == 0 ||
-                          config_data.active_video_source[f].active_port >= 65535) {
-                          fprintf(stderr,"ERROR: INVALID PORT SELECTED: %d\n",
-                                  config_data.active_video_source[f].active_port);
-                          return -1;
-                      }
-
-                      if (inet_aton(config_data.active_video_source[f].active_ip, &addr) == 0) {
-                          fprintf(stderr,"ERROR: INVALID IP ADDRESS: %s\n",
-                                  config_data.active_video_source[f].active_ip);
-                          return -1;
-                      }
+                  if (parse_ip_list(optarg, config_data.active_video_source, MAX_MUX_SOURCES) < 0) {
+                      return -1;
                   }
               }
               break;
 #if !defined(ENABLE_TRANSCODE)
           case 'I': // audio addresses
               if (optarg) {
-                  int l;
-                  int f;
-                  int a;
-                  int p;
-                  char current_ip[UDP_MAX_IFNAME];
-                  char current_port[UDP_MAX_IFNAME];
-                  int optlen = strlen(optarg);
-                  int parsing_port = 0;
-
-                  memset(current_ip,0,sizeof(current_ip));
-                  memset(current_port,0,sizeof(current_port));
-                  a = 0;
-                  f = 0;
-                  p = 0;
-                  for (l = 0; l < optlen; l++) {
-                      int colon = 0;
-
-                      if (optarg[l] != ',' && optarg[l] != '\0') {
-                          if (optarg[l] == ':') {
-                              parsing_port = 1;
-                              colon = 1;
-                          }
-
-                          if (parsing_port) {
-                              if (!colon) {
-                                  current_port[p] = optarg[l];
-                                  p++;
-                              }
-                          } else {
-                              current_ip[f] = optarg[l];
-                              f++;
-                          }
-                      } else {
-                          parsing_port = 0;
-                          snprintf(config_data.active_audio_source[a].active_ip,UDP_MAX_IFNAME-1,"%s",current_ip);
-                          config_data.active_audio_source[a].active_port = atol(current_port);
-                          fprintf(stderr,"STATUS: Source %d IP: %s:%d\n",
-                                  a,
-                                  config_data.active_audio_source[a].active_ip,
-                                  config_data.active_audio_source[a].active_port);
-                          f = 0;
-                          p = 0;
-                          a++;
-                      }
-                  }
-
-                  snprintf(config_data.active_audio_source[a].active_ip,UDP_MAX_IFNAME-1,"%s",current_ip);
-                  config_data.active_audio_source[a].active_port = atol(current_port);
-                  fprintf(stderr,"STATUS: Source %d IP: %s:%d\n",
-                          a,
-                          config_data.active_audio_source[a].active_ip,
-                          config_data.active_audio_source[a].active_port);
-                  a++;
-
-                  for (f = 0; f < a; f++) {
-                      struct in_addr addr;
-
-                      if (config_data.active_audio_source[f].active_port == 0 ||
-                          config_data.active_audio_source[f].active_port >= 65535) {
-                          fprintf(stderr,"ERROR: INVALID PORT SELECTED: %d\n",
-                                  config_data.active_audio_source[f].active_port);
-                          return -1;
-                      }
-
-                      if (inet_aton(config_data.active_audio_source[f].active_ip, &addr) == 0) {
-                          fprintf(stderr,"ERROR: INVALID IP ADDRESS: %s\n",
-                                  config_data.active_audio_source[f].active_ip);
-                          return -1;
-                      }
+                  if (parse_ip_list(optarg, config_data.active_audio_source, MAX_MUX_SOURCES) < 0) {
+                      return -1;
                   }
               }
               break;
@@ -1063,8 +1082,9 @@ static int parse_input_options(int argc, char **argv)
           case 'S':
               if (optarg) {
                   config_data.active_video_sources = atoi(optarg);
+                  // hlsmux keeps per-source state in arrays of MAX_VIDEO_SOURCES
                   if (config_data.active_video_sources < 0 ||
-                      config_data.active_video_sources > 10) {
+                      config_data.active_video_sources > MAX_VIDEO_SOURCES) {
                       fprintf(stderr,"ERROR: INVALID NUMBER OF VIDEO SOURCES: %d\n", config_data.active_video_sources);
                       return -1;
                   }
@@ -1077,7 +1097,7 @@ static int parse_input_options(int argc, char **argv)
               if (optarg) {
                   config_data.active_video_sources = atoi(optarg);
                   if (config_data.active_video_sources < 0 ||
-                      config_data.active_video_sources > 10) {
+                      config_data.active_video_sources > MAX_VIDEO_SOURCES) {
                       fprintf(stderr,"ERROR: INVALID NUMBER OF VIDEO SOURCES: %d\n", config_data.active_video_sources);
                       return -1;
                   }
@@ -1089,7 +1109,7 @@ static int parse_input_options(int argc, char **argv)
               if (optarg) {
                   config_data.active_audio_sources = atoi(optarg);
                   if (config_data.active_audio_sources < 0 ||
-                      config_data.active_audio_sources > 10) {
+                      config_data.active_audio_sources > MAX_AUDIO_SOURCES) {
                       fprintf(stderr,"ERROR: INVALID NUMBER OF AUDIO SOURCES: %d\n", config_data.active_audio_sources);
                       return -1;
                   }
@@ -1293,12 +1313,19 @@ int use_frame(fillet_app_struct *core, sorted_frame_struct **frame_data, int ent
     int i;
     sorted_frame_struct *get_frame;
 
+    if (entries <= 0) {
+        return 0;
+    }
+
     // start from the top
     pos = 0;
     get_frame = (sorted_frame_struct*)frame_data[pos];
-    for (i = pos; i < entries; i++) {
+    // shift the remaining entries down - the old loop copied frame_data[entries]
+    // which reads one past the end of the array when it is full
+    for (i = pos; i < entries - 1; i++) {
         frame_data[i] = frame_data[i+1];
     }
+    frame_data[entries - 1] = NULL;
 
     if (!get_frame) {
         fprintf(stderr,"warning: no frame returned in use_frame\n");
@@ -1315,7 +1342,14 @@ int use_frame(fillet_app_struct *core, sorted_frame_struct **frame_data, int ent
         *output_frame = get_frame;
     } else {
         *output_frame = NULL;
-        //possibility for orphaned pool memory here- not using this right now
+        // return the payload as well, otherwise every dumped frame leaks a
+        // compressed buffer (and a pool slot) on each sync thread (re)start
+        if (get_frame->frame_type == FRAME_TYPE_VIDEO) {
+            memory_return(core->compressed_video_pool, get_frame->buffer);
+        } else {
+            memory_return(core->compressed_audio_pool, get_frame->buffer);
+        }
+        get_frame->buffer = NULL;
         memory_return(core->frame_msg_pool, (void*)get_frame);
         get_frame = NULL;
     }
@@ -1329,6 +1363,7 @@ int add_frame(sorted_frame_struct **frame_data, int entries, sorted_frame_struct
     int new_count;
 
     if (entries >= capacity) {
+        // not inserted - the caller still owns new_frame
         return entries;
     }
 
@@ -1346,23 +1381,29 @@ int dump_frames(fillet_app_struct *core, sorted_frame_struct **frame_data, int m
 {
     int i;
 
-    fprintf(stderr,"-------------- dumping out frame data ------------\n");
+    if (enable_verbose) {
+        fprintf(stderr,"-------------- dumping out frame data ------------\n");
+    }
     for (i = 0; i < max; i++) {
         if (frame_data[i]) {
             if (frame_data[i]->frame_type == FRAME_TYPE_VIDEO) {
-                fprintf(stderr,"[I:%4d] VIDEO:  SOURCE:%d PTS:%ld\n",
-                        i,
-                        frame_data[i]->source,
-                        frame_data[i]->full_time);
+                if (enable_verbose) {
+                    fprintf(stderr,"[I:%4d] VIDEO:  SOURCE:%d PTS:%ld\n",
+                            i,
+                            frame_data[i]->source,
+                            frame_data[i]->full_time);
+                }
                 memory_return(core->compressed_video_pool, frame_data[i]->buffer);
                 frame_data[i]->buffer = NULL;
                 memory_return(core->frame_msg_pool, frame_data[i]);
                 frame_data[i] = NULL;
             } else {
-                fprintf(stderr,"[I:%4d] AUDIO:  SOURCE:%d PTS:%ld\n",
-                        i,
-                        frame_data[i]->source,
-                        frame_data[i]->full_time);
+                if (enable_verbose) {
+                    fprintf(stderr,"[I:%4d] AUDIO:  SOURCE:%d PTS:%ld\n",
+                            i,
+                            frame_data[i]->source,
+                            frame_data[i]->full_time);
+                }
                 memory_return(core->compressed_audio_pool, frame_data[i]->buffer);
                 frame_data[i]->buffer = NULL;
                 memory_return(core->frame_msg_pool, frame_data[i]);
@@ -1374,6 +1415,91 @@ int dump_frames(fillet_app_struct *core, sorted_frame_struct **frame_data, int m
     }
 
     return 0;
+}
+
+static void release_frame(fillet_app_struct *core, sorted_frame_struct *frame)
+{
+    if (!frame) {
+        return;
+    }
+    if (frame->frame_type == FRAME_TYPE_VIDEO) {
+        memory_return(core->compressed_video_pool, frame->buffer);
+    } else {
+        memory_return(core->compressed_audio_pool, frame->buffer);
+    }
+    frame->buffer = NULL;
+    memory_return(core->frame_msg_pool, frame);
+}
+
+// called with sync_lock held
+static void flush_synchronizer_locked(fillet_app_struct *core)
+{
+    dump_frames(core, core->video_frame_data, MAX_FRAME_DATA_SYNC_VIDEO);
+    dump_frames(core, core->audio_frame_data, MAX_FRAME_DATA_SYNC_AUDIO);
+    // reset the counts while still holding the lock so a frame added by another
+    // thread can not slip in between the dump and the reset (and then leak)
+    video_synchronizer_entries = 0;
+    audio_synchronizer_entries = 0;
+}
+
+// Ask for the frame sync thread to be restarted.
+//
+// The old code called pthread_join() on the sync thread (and stopped the
+// transcoder threads) from whichever thread detected the problem.  That could
+// join a thread id main had already replaced, join the same thread twice, or
+// deadlock when two producer threads (e.g. the audio and video encoder) tried
+// to stop each other at the same time.  Now only main joins/restarts threads.
+static void request_sync_restart(fillet_app_struct *core, const char *reason)
+{
+    pthread_mutex_lock(&sync_lock);
+    flush_synchronizer_locked(core);
+    pthread_mutex_unlock(&sync_lock);
+
+    fprintf(stderr,"SESSION:%d (MAIN) STATUS: requesting frame sync restart: %s\n", core->session_id, reason);
+    syslog(LOG_INFO,"SESSION:%d (MAIN) STATUS: requesting frame sync restart: %s\n", core->session_id, reason);
+
+    if (enable_transcode) {
+        // this is what the sync thread did in transcode mode once it noticed
+        // the restart request, so do it directly
+        send_direct_error(core, SIGNAL_SERVICE_RESTART, "Unrecoverable Discontinuity Detected - Restarting Service");
+        _Exit(0);
+    }
+
+    quit_sync_thread = 1;
+}
+
+// Insert a frame into the synchronizer.  Returns 1 if the synchronizer is full
+// and a restart is needed.  If the frame could not be inserted it is released
+// here (the old code leaked it).
+static int sync_add_frame(fillet_app_struct *core, sorted_frame_struct *new_frame, int is_video)
+{
+    int restart = 0;
+    int before;
+    int after;
+
+    pthread_mutex_lock(&sync_lock);
+    if (is_video) {
+        before = video_synchronizer_entries;
+        after = add_frame(core->video_frame_data, before, new_frame, MAX_FRAME_DATA_SYNC_VIDEO);
+        video_synchronizer_entries = after;
+        if (after >= MAX_FRAME_DATA_SYNC_VIDEO) {
+            restart = 1;
+        }
+    } else {
+        before = audio_synchronizer_entries;
+        after = add_frame(core->audio_frame_data, before, new_frame, MAX_FRAME_DATA_SYNC_AUDIO);
+        audio_synchronizer_entries = after;
+        if (after >= MAX_FRAME_DATA_SYNC_AUDIO) {
+            restart = 1;
+        }
+    }
+    pthread_mutex_unlock(&sync_lock);
+
+    if (after == before) {
+        release_frame(core, new_frame);
+        restart = 1;
+    }
+    return restart;
 }
 
 static void *frame_sync_thread(void *context)
@@ -1397,13 +1523,20 @@ static void *frame_sync_thread(void *context)
         audio_sync = 0;
         video_sync = 0;
 
+        if (shutdown_sync_thread) {
+            // application shutdown - leave quietly
+            pthread_mutex_lock(&sync_lock);
+            flush_synchronizer_locked(core);
+            pthread_mutex_unlock(&sync_lock);
+            fprintf(stderr,"frame_sync_thread: session=%d, leaving sync thread due to shutdown\n", core->session_id);
+            sync_thread_running = 0;
+            return NULL;
+        }
+
         if (quit_sync_thread) {
             pthread_mutex_lock(&sync_lock);
-            dump_frames(core, core->video_frame_data, MAX_FRAME_DATA_SYNC_VIDEO);
-            dump_frames(core, core->audio_frame_data, MAX_FRAME_DATA_SYNC_AUDIO);
+            flush_synchronizer_locked(core);
             pthread_mutex_unlock(&sync_lock);
-            video_synchronizer_entries = 0;
-            audio_synchronizer_entries = 0;
             fprintf(stderr,"frame_sync_thread: session=%d, leaving sync thread due to discontinuity\n", core->session_id);
             sync_thread_running = 0;
 
@@ -1422,8 +1555,8 @@ static void *frame_sync_thread(void *context)
             if (print_entries > 200) {
                 fprintf(stderr,"SESSION:%d (MAIN) STATUS: audio_synchronizer_entries:%d  video_synchronizer_entries:%d\n",
                         core->session_id,
-                        audio_synchronizer_entries,
-                        video_synchronizer_entries);
+                        (int)audio_synchronizer_entries,
+                        (int)video_synchronizer_entries);
                 print_entries = 0;
             }
             print_entries++;
@@ -1463,8 +1596,10 @@ static void *frame_sync_thread(void *context)
                 print_current_time++;
             }
 
-            fprintf(stderr,"frame_sync_thread: current_audio_time=%ld, current_video_time=%ld\n",
-                    current_audio_time, current_video_time);
+            if (enable_verbose) {
+                fprintf(stderr,"frame_sync_thread: current_audio_time=%ld, current_video_time=%ld\n",
+                        current_audio_time, current_video_time);
+            }
 
             if (current_audio_time <= current_video_time) {
                 no_grab = 0;
@@ -1495,13 +1630,15 @@ static void *frame_sync_thread(void *context)
                     }
                 }
             } else {
-                fprintf(stderr,"frame_sync_thread: not grabbing audio, delta=%ld (cvt=%ld cat=%ld), active_sources=%d, audio_sync_entries=:%d, video_sync_entries=%d\n",
-                        current_video_time - current_audio_time,
-                        current_video_time,
-                        current_audio_time,
-                        active_video_sources,
-                        audio_synchronizer_entries,
-                        video_synchronizer_entries);
+                if (enable_verbose) {
+                    fprintf(stderr,"frame_sync_thread: not grabbing audio, delta=%ld (cvt=%ld cat=%ld), active_sources=%d, audio_sync_entries=:%d, video_sync_entries=%d\n",
+                            current_video_time - current_audio_time,
+                            current_video_time,
+                            current_audio_time,
+                            active_video_sources,
+                            (int)audio_synchronizer_entries,
+                            (int)video_synchronizer_entries);
+                }
                 first_grab = 0;
 
                 no_grab++;
@@ -1584,32 +1721,19 @@ int audio_sink_frame_callback(fillet_app_struct *core, uint8_t *new_buffer, int 
     new_frame->time_received = 0;
     memset(new_frame->lang_tag,0,sizeof(new_frame->lang_tag));
 
-    pthread_mutex_lock(&sync_lock);
-    audio_synchronizer_entries = add_frame(core->audio_frame_data, audio_synchronizer_entries, new_frame, MAX_FRAME_DATA_SYNC_AUDIO);
-    if (audio_synchronizer_entries >= MAX_FRAME_DATA_SYNC_AUDIO) {
-        fprintf(stderr,"SESSION:%d (MAIN) ERROR: excessive audio_synchronizer_entries:%d\n",
-                core->session_id, audio_synchronizer_entries);
-        restart_sync_thread = 1;
+    if (quit_sync_thread || shutdown_sync_thread) {
+        // sync thread is going away - do not queue more data into it
+        release_frame(core, new_frame);
+        return 0;
     }
-    pthread_mutex_unlock(&sync_lock);
 
+    restart_sync_thread = sync_add_frame(core, new_frame, 0);
     if (restart_sync_thread) {
-        fprintf(stderr,"GETTING SYNC LOCK\n");
-        pthread_mutex_lock(&sync_lock);
-        dump_frames(core, core->video_frame_data, MAX_FRAME_DATA_SYNC_VIDEO);
-        dump_frames(core, core->audio_frame_data, MAX_FRAME_DATA_SYNC_AUDIO);
-        pthread_mutex_unlock(&sync_lock);
-        fprintf(stderr,"DONE WITH SYNC LOCK\n");
-        video_synchronizer_entries = 0;
-        audio_synchronizer_entries = 0;
-        quit_sync_thread = 1;
-#if defined(ENABLE_TRANSCODE)
-        stop_video_transcode_threads(core);
-        stop_audio_transcode_threads(core);
-#endif // ENABLE_TRANSCODE
-        fprintf(stderr,"WAITING FOR SYNC THREAD TO STOP\n");
-        pthread_join(frame_sync_thread_id, NULL);
-        fprintf(stderr,"DONE WAITING FOR SYNC THREAD TO STOP\n");
+        fprintf(stderr,"SESSION:%d (MAIN) ERROR: excessive audio_synchronizer_entries:%d\n",
+                core->session_id, (int)audio_synchronizer_entries);
+        // this runs on an audio encoder thread: it must not stop/join the
+        // transcoder threads itself (self join / mutual join deadlock)
+        request_sync_restart(core, "audio synchronizer overflow");
     }
 
     return 0;
@@ -1676,7 +1800,9 @@ int video_sink_frame_callback(fillet_app_struct *core, uint8_t *new_buffer, int 
                 int nal_type = (new_buffer[i+3] & 0x7f) >> 1;
                 if (nal_type == 19 ||
                     nal_type == 20) {   // IDR
-                    fprintf(stderr,"\n\nHEVC SYNC FRAME FOUND\n\n");
+                    if (enable_verbose) {
+                        fprintf(stderr,"HEVC SYNC FRAME FOUND\n");
+                    }
                     sync_frame = 1;
                     break;
                 }
@@ -1713,30 +1839,17 @@ int video_sink_frame_callback(fillet_app_struct *core, uint8_t *new_buffer, int 
     memset(new_frame->lang_tag,0,sizeof(new_frame->lang_tag));
     //    }
 
-    pthread_mutex_lock(&sync_lock);
-    video_synchronizer_entries = add_frame(core->video_frame_data, video_synchronizer_entries, new_frame, MAX_FRAME_DATA_SYNC_VIDEO);
-    if (video_synchronizer_entries >= MAX_FRAME_DATA_SYNC_VIDEO) {
-        fprintf(stderr,"video_sink_frame_callback: session=%d, excessive video_synchronizer_entries=%d\n",
-                core->session_id, video_synchronizer_entries);
-        restart_sync_thread = 1;
+    if (quit_sync_thread || shutdown_sync_thread) {
+        release_frame(core, new_frame);
+        return 0;
     }
-    pthread_mutex_unlock(&sync_lock);
 
+    restart_sync_thread = sync_add_frame(core, new_frame, 1);
     if (restart_sync_thread) {
-        fprintf(stderr,"GETTING SYNC LOCK\n");
-        pthread_mutex_lock(&sync_lock);
-        dump_frames(core, core->video_frame_data, MAX_FRAME_DATA_SYNC_VIDEO);
-        dump_frames(core, core->audio_frame_data, MAX_FRAME_DATA_SYNC_AUDIO);
-        pthread_mutex_unlock(&sync_lock);
-        fprintf(stderr,"DONE WITH SYNC LOCK\n");
-        video_synchronizer_entries = 0;
-        audio_synchronizer_entries = 0;
-        quit_sync_thread = 1;
-        stop_video_transcode_threads(core);
-        stop_audio_transcode_threads(core);
-        fprintf(stderr,"WAITING FOR SYNC THREAD TO STOP\n");
-        pthread_join(frame_sync_thread_id, NULL);
-        fprintf(stderr,"DONE WAITING FOR SYNC THREAD TO STOP\n");
+        fprintf(stderr,"video_sink_frame_callback: session=%d, excessive video_synchronizer_entries=%d\n",
+                core->session_id, (int)video_synchronizer_entries);
+        // this runs on a video encoder thread: see request_sync_restart()
+        request_sync_restart(core, "video synchronizer overflow");
     }
     return 0;
 }
@@ -1856,23 +1969,25 @@ static int receive_frame(uint8_t *sample, int sample_size, int sample_type, uint
                 int64_t delta_dts = dts + vstream->overflow_dts - vstream->last_timestamp_dts;
                 int64_t immediate_delta_dts = dts - vstream->last_timestamp_dts;
 
-                fprintf(stderr,"receive_frame: (video=%d), pts=%ld, dts=%ld, last_timestamp_dts=%ld, overflow_dts=%ld, immediate_delta_dts=%ld, delta_dts=%ld\n",
-                        source,
-                        pts,
-                        dts,
-                        vstream->last_timestamp_dts,
-                        vstream->overflow_dts,
-                        immediate_delta_dts,
-                        delta_dts);
+                if (enable_verbose) {
+                    fprintf(stderr,"receive_frame: (video=%d), pts=%ld, dts=%ld, last_timestamp_dts=%ld, overflow_dts=%ld, immediate_delta_dts=%ld, delta_dts=%ld\n",
+                            source,
+                            pts,
+                            dts,
+                            vstream->last_timestamp_dts,
+                            vstream->overflow_dts,
+                            immediate_delta_dts,
+                            delta_dts);
+                }
 
                 if (immediate_delta_dts < 0) {
                     if (vstream->last_timestamp_dts <= 8589900000 && dts > 50000) {
                         skip_video_sample = 1;
-                        fprintf(stderr,"receive_frame: (video=%d), last_timestamp_pts=%ld, pts=%ld, immediate_delta_dts=%ld, dropping sample\n",
+                        fprintf(stderr,"receive_frame: (video=%d), last_timestamp_dts=%ld, dts=%ld, immediate_delta_dts=%ld, dropping sample\n",
                                 source,
                                 vstream->last_timestamp_dts,
-                                immediate_delta_dts,
-                                dts);
+                                dts,
+                                immediate_delta_dts);
                         vstream->suspicious_video++;
                         if (vstream->suspicious_video >= 10) {
                             restart_sync_thread = 1;
@@ -2025,7 +2140,7 @@ static int receive_frame(uint8_t *sample, int sample_size, int sample_type, uint
                        core->scte35_triggered);
 
                 if (core->scte35_triggered) {
-                    core->scte35_duration_remaining = core->scte35_duration - abs(scte35_time_diff);
+                    core->scte35_duration_remaining = core->scte35_duration - llabs(scte35_time_diff);
                     new_frame->splice_duration_remaining = core->scte35_duration_remaining;
                     if (new_frame->splice_duration_remaining < 0) {
                         new_frame->splice_duration_remaining = 0;
@@ -2153,13 +2268,11 @@ static int receive_frame(uint8_t *sample, int sample_size, int sample_type, uint
                 }
 #endif // ENABLE_TRANSCODE
             } else {
-                if (sync_thread_running && !quit_sync_thread) {
-                    pthread_mutex_lock(&sync_lock);
-                    video_synchronizer_entries = add_frame(core->video_frame_data, video_synchronizer_entries, new_frame, MAX_FRAME_DATA_SYNC_VIDEO);
-                    if (video_synchronizer_entries >= MAX_FRAME_DATA_SYNC_VIDEO) {
+                if (sync_thread_running && !quit_sync_thread && !shutdown_sync_thread) {
+                    if (sync_add_frame(core, new_frame, 1)) {
                         restart_sync_thread = 1;
                     }
-                    pthread_mutex_unlock(&sync_lock);
+                    new_frame = NULL;
                 } else {
                     memory_return(core->compressed_video_pool, new_frame->buffer);
                     new_frame->buffer = NULL;
@@ -2197,8 +2310,9 @@ static int receive_frame(uint8_t *sample, int sample_size, int sample_type, uint
                     audio_streams);
         }
 
-        if (sub_source < 0 || sub_source > MAX_AUDIO_SOURCES) {
-            // error
+        if (sub_source < 0 || sub_source >= MAX_AUDIO_STREAMS) {
+            // more audio pids than we track - drop them
+            return 0;
         }
 
         if (audio_streams != -1) {
@@ -2344,13 +2458,11 @@ static int receive_frame(uint8_t *sample, int sample_size, int sample_type, uint
                 }
 #endif // ENABLE_TRANSCODE
             } else {
-                if (sync_thread_running && !quit_sync_thread) {
-                    pthread_mutex_lock(&sync_lock);
-                    audio_synchronizer_entries = add_frame(core->audio_frame_data, audio_synchronizer_entries, new_frame, MAX_FRAME_DATA_SYNC_AUDIO);
-                    if (audio_synchronizer_entries >= MAX_FRAME_DATA_SYNC_AUDIO) {
+                if (sync_thread_running && !quit_sync_thread && !shutdown_sync_thread) {
+                    if (sync_add_frame(core, new_frame, 0)) {
                         restart_sync_thread = 1;
                     }
-                    pthread_mutex_unlock(&sync_lock);
+                    new_frame = NULL;
                 } else {
                     memory_return(core->compressed_audio_pool, new_frame->buffer);
                     new_frame->buffer = NULL;
@@ -2364,18 +2476,10 @@ static int receive_frame(uint8_t *sample, int sample_size, int sample_type, uint
     }
 
     if (restart_sync_thread) {
-        pthread_mutex_lock(&sync_lock);
-        dump_frames(core, core->video_frame_data, MAX_FRAME_DATA_SYNC_VIDEO);
-        dump_frames(core, core->audio_frame_data, MAX_FRAME_DATA_SYNC_AUDIO);
-        pthread_mutex_unlock(&sync_lock);
-        video_synchronizer_entries = 0;
-        audio_synchronizer_entries = 0;
-        quit_sync_thread = 1;
-#if defined(ENABLE_TRANSCODE)
-        stop_video_transcode_threads(core);
-        stop_audio_transcode_threads(core);
-#endif // ENABLE_TRANSCODE
-        pthread_join(frame_sync_thread_id, NULL);
+        // main joins and restarts the sync thread (see the main loop).  The
+        // old code joined it here, which could happen from several udp
+        // threads at once (double join of the same thread id).
+        request_sync_restart(core, "receive_frame discontinuity");
     }
     return 0;
 }
@@ -2386,12 +2490,32 @@ int main(int argc, char **argv)
      int i;
      fillet_app_struct *core;
      pthread_t client_thread_id;
+     int client_thread_started = 0;
+     int video_udp_started[MAX_MUX_SOURCES];
+     int audio_udp_started[MAX_MUX_SOURCES];
      int c;
      int loop_count = 0;
 
+     memset(video_udp_started, 0, sizeof(video_udp_started));
+     memset(audio_udp_started, 0, sizeof(audio_udp_started));
+
      socket_udp_global_init();
 
+     // curl_global_init() is not thread safe, do it once before any thread exists
+     curl_global_init(CURL_GLOBAL_ALL);
+
+     {
+         // backtrace() may malloc on its first call (it loads libgcc),
+         // so prime it here rather than inside the signal handler
+         void *prime[1];
+         backtrace(prime, 1);
+     }
      signal(SIGSEGV, crash_handler);
+     signal(SIGBUS, crash_handler);
+     signal(SIGFPE, crash_handler);
+     signal(SIGABRT, crash_handler);
+     // a dropped http/webdav connection must not kill the process
+     signal(SIGPIPE, SIG_IGN);
 
      config_data.window_size = DEFAULT_WINDOW_SIZE;
      config_data.segment_length = DEFAULT_SEGMENT_LENGTH;
@@ -2423,6 +2547,7 @@ int main(int argc, char **argv)
      snprintf(config_data.manifest_fmp4,MAX_STR_SIZE-1,"masterfmp4.m3u8");
 
      ret = parse_input_options(argc, argv);
+     config_data.verbose = !!enable_verbose;
 #if defined(ENABLE_TRANSCODE)
      if (config_data.active_video_sources > 0) {
          config_data.active_audio_sources = audio_streams;
@@ -2436,12 +2561,12 @@ int main(int argc, char **argv)
          fprintf(stderr,"\n\n");
 #if defined(ENABLE_TRANSCODE)
          fprintf(stderr,"INPUT TRANSCODE OPTIONS (AUDIO AND VIDEO MUST BE ON SAME TRANSPORT STREAM)\n");
-         fprintf(stderr,"       --sources      [NUMBER OF SOURCES - TO PACKAGE ABR SOURCES: MUST BE >= 1 && <= 10]\n");
+         fprintf(stderr,"       --sources      [NUMBER OF SOURCES - TO PACKAGE ABR SOURCES: MUST BE >= 1 && <= %d]\n", MAX_VIDEO_SOURCES);
          //fprintf(stderr,"       --type          [TYPE OF SOURCE - stream,file]\n");
 #else
          fprintf(stderr,"INPUT PACKAGING OPTIONS (AUDIO AND VIDEO CAN BE SEPARATE STREAMS)\n");
-         fprintf(stderr,"       --vsources      [NUMBER OF VIDEO SOURCES - TO PACKAGE ABR SOURCES: MUST BE >= 1 && <= 10]\n");
-         fprintf(stderr,"       --asources      [NUMBER OF AUDIO SOURCES - TO PACKAGE ABR SOURCES: MUST BE >= 1 && <= 10]\n");
+         fprintf(stderr,"       --vsources      [NUMBER OF VIDEO SOURCES - TO PACKAGE ABR SOURCES: MUST BE >= 1 && <= %d]\n", MAX_VIDEO_SOURCES);
+         fprintf(stderr,"       --asources      [NUMBER OF AUDIO SOURCES - TO PACKAGE ABR SOURCES: MUST BE >= 1 && <= %d]\n", MAX_AUDIO_SOURCES);
          //fprintf(stderr,"       --type          [TYPE OF SOURCE - stream,file]\n");
 #endif
          fprintf(stderr,"\n");
@@ -2529,6 +2654,15 @@ int main(int argc, char **argv)
          fprintf(stderr,"\n");
          return 1;
      }
+
+     if (enable_transcode && config_data.active_video_sources > config_data.num_outputs) {
+         // in transcode mode the per-source stream state is sized by the number of outputs
+         // and receive_frame() indexes it with the input source number
+         fprintf(stderr,"FILLET: ERROR: Incompatible runtime mode- more input sources (%d) than transcoder outputs (%d)\n",
+                 config_data.active_video_sources, config_data.num_outputs);
+         fprintf(stderr,"\n");
+         return 1;
+     }
 #endif // ENABLE_TRANSCODE
 
      fprintf(stderr,"FILLET: Creating core fillet application (active_video_sources:%d active_audio_sources:%d)\n",
@@ -2544,6 +2678,11 @@ int main(int argc, char **argv)
 #else
      core = create_fillet_core(&config_data, config_data.active_video_sources, config_data.active_audio_sources);
 #endif
+     if (!core) {
+         fprintf(stderr,"FILLET: ERROR: unable to create the application core (out of memory?)\n");
+         syslog(LOG_ERR,"FILLET: ERROR: unable to create the application core\n");
+         return 1;
+     }
 
      // basic command line mode for testing purposes
      core->session_id = 1;
@@ -2610,36 +2749,78 @@ int main(int argc, char **argv)
          start_webdav_threads(core);
 
          sync_thread_running = 1;
-         pthread_create(&frame_sync_thread_id, NULL, frame_sync_thread, (void*)core);
+         if (pthread_create(&frame_sync_thread_id, NULL, frame_sync_thread, (void*)core) != 0) {
+             fprintf(stderr,"FILLET: ERROR: unable to start the frame sync thread\n");
+             sync_thread_running = 0;
+             goto cleanup_main_app;
+         }
+         frame_sync_thread_started = 1;
          core->source_running = 1;
 
-         // need to adapt for combined audio and video sources
-         // also where are these cleaned up?
-
+         // the udp threads are joined in the cleanup below
+         // (in transcode mode active_video_sources <= num_outputs, which is the
+         //  size of source_video_stream[] - checked above)
          for (i = 0; i < config_data.active_video_sources; i++) {
              udp_thread_data_struct *video_udp;
              video_udp = (udp_thread_data_struct*)malloc(sizeof(udp_thread_data_struct));
+             if (!video_udp) {
+                 fprintf(stderr,"FILLET: ERROR: out of memory starting video source %d\n", i);
+                 core->source_running = 0;
+                 goto cleanup_main_app;
+             }
              video_udp->core = core;
              video_udp->source_index = i;
              snprintf(video_udp->udp_source_ipaddr, MAX_STR_SIZE-1, "%s", core->fillet_video_input[i].udp_source_ipaddr);
              video_udp->udp_source_port = core->fillet_video_input[i].udp_source_port;
+#if defined(ENABLE_TRANSCODE)
+             // the transcoder has no separate audio sources - audio comes with the video
+             video_udp->media_filter = TS_MEDIA_ALL;
+#else
+             // the audio comes from the audio sources; passing the audio of a video
+             // source on as well duplicated it and, with more video than audio
+             // sources, indexed past source_audio_stream[] (and the video of an
+             // audio source was muxed a second time into the video output)
+             video_udp->media_filter = TS_MEDIA_VIDEO;
+#endif
              fprintf(stderr,"starting video udp_source_thread: %d\n", i);
-             pthread_create(&core->source_video_stream[i].udp_source_thread_id, NULL, udp_source_thread, (void*)video_udp);
+             if (pthread_create(&core->source_video_stream[i].udp_source_thread_id, NULL, udp_source_thread, (void*)video_udp) != 0) {
+                 fprintf(stderr,"FILLET: ERROR: unable to start video source thread %d\n", i);
+                 free(video_udp);
+                 core->source_running = 0;
+                 goto cleanup_main_app;
+             }
+             video_udp_started[i] = 1;
          }
 #if !defined(ENABLE_TRANSCODE)
          for (i = 0; i < config_data.active_audio_sources; i++) {
              udp_thread_data_struct *audio_udp;
              audio_udp = (udp_thread_data_struct*)malloc(sizeof(udp_thread_data_struct));
+             if (!audio_udp) {
+                 fprintf(stderr,"FILLET: ERROR: out of memory starting audio source %d\n", i);
+                 core->source_running = 0;
+                 goto cleanup_main_app;
+             }
              audio_udp->core = core;
              audio_udp->source_index = i;
              snprintf(audio_udp->udp_source_ipaddr, MAX_STR_SIZE-1, "%s", core->fillet_audio_input[i].udp_source_ipaddr);
              audio_udp->udp_source_port = core->fillet_audio_input[i].udp_source_port;
+             audio_udp->media_filter = TS_MEDIA_AUDIO;
              fprintf(stderr,"starting audio udp_source_thread: %d\n", i);
-             pthread_create(&core->source_audio_stream[i].udp_source_thread_id, NULL, udp_source_thread, (void*)audio_udp);
+             if (pthread_create(&core->source_audio_stream[i].udp_source_thread_id, NULL, udp_source_thread, (void*)audio_udp) != 0) {
+                 fprintf(stderr,"FILLET: ERROR: unable to start audio source thread %d\n", i);
+                 free(audio_udp);
+                 core->source_running = 0;
+                 goto cleanup_main_app;
+             }
+             audio_udp_started[i] = 1;
          }
 #endif
 
-         pthread_create(&client_thread_id, NULL, status_thread, (void*)core);
+         if (pthread_create(&client_thread_id, NULL, status_thread, (void*)core) == 0) {
+             client_thread_started = 1;
+         } else {
+             fprintf(stderr,"FILLET: WARNING: unable to start the status thread - status will not be reported\n");
+         }
 
          /*#if defined(ENABLE_TRANSCODE)
          pthread_create(&client_thread_id, NULL, status_thread, (void*)core);
@@ -2648,10 +2829,17 @@ int main(int argc, char **argv)
          #endif*/
          while (core->source_running) {
              if (quit_sync_thread) {
-                 while (sync_thread_running) {
-                     // this is signaled in the sync_thread
-                     usleep(10000);
+                 // the sync thread exits on its own once it sees quit_sync_thread,
+                 // main is the only place that joins and restarts it
+                 if (frame_sync_thread_started) {
+                     pthread_join(frame_sync_thread_id, NULL);
+                     frame_sync_thread_started = 0;
                  }
+                 sync_thread_running = 0;
+                 // drop anything that was queued between the flush and the join
+                 pthread_mutex_lock(&sync_lock);
+                 flush_synchronizer_locked(core);
+                 pthread_mutex_unlock(&sync_lock);
                  quit_sync_thread = 0;
                  // sync thread will restart if things choke up on the front-end and the sorted queue
                  // gets messed up (could be a result of missing/corrupt/lost data)
@@ -2670,11 +2858,15 @@ int main(int argc, char **argv)
                  fprintf(stderr,"STATUS: RESTARTING FRAME SYNC THREAD\n");
                  sync_thread_running = 1;
                  core->sync_thread_restart_count++;
-#if defined(ENABLE_TRANSCODE)
-                 start_video_transcode_threads(core);
-                 start_audio_transcode_threads(core);
-#endif // ENABLE_TRANSCODE
-                 pthread_create(&frame_sync_thread_id, NULL, frame_sync_thread, (void*)core);
+                 // (in transcode mode a sync restart exits the process so the container
+                 //  restarts it - the transcoder threads are never stopped/restarted here)
+                 if (pthread_create(&frame_sync_thread_id, NULL, frame_sync_thread, (void*)core) != 0) {
+                     fprintf(stderr,"FILLET: ERROR: unable to restart the frame sync thread - exiting for respawn\n");
+                     sync_thread_running = 0;
+                     send_direct_error(core, SIGNAL_SERVICE_RESTART, "Unable to restart frame sync - Restarting Service");
+                     _Exit(0);
+                 }
+                 frame_sync_thread_started = 1;
              }
 
              loop_count++;
@@ -2686,7 +2878,7 @@ int main(int argc, char **argv)
              if (core->transcode_enabled) {
                  if (loop_count >= LEVEL_CHECK_THRESHOLD) {
                      char signal_msg[MAX_STR_SIZE];
-                     int n;
+                     int n = 0;   // decode/deinterlace are single instance, reported as index 0
 
                      int video_decode_frames_waiting;
                      int video_deinterlace_frames_waiting;
@@ -2819,13 +3011,47 @@ int main(int argc, char **argv)
          //pthread_join(client_thread_id, NULL);
 
 cleanup_main_app:
-         stop_webdav_threads(core);
-         stop_signal_thread(core);
+         // shutdown order: inputs -> transcoder -> sync -> mux -> uploads/signals -> status -> memory
+         core->source_running = 0;
+         for (i = 0; i < config_data.active_video_sources && i < MAX_MUX_SOURCES; i++) {
+             if (video_udp_started[i]) {
+                 pthread_join(core->source_video_stream[i].udp_source_thread_id, NULL);
+                 video_udp_started[i] = 0;
+             }
+         }
+#if !defined(ENABLE_TRANSCODE)
+         for (i = 0; i < config_data.active_audio_sources && i < MAX_MUX_SOURCES; i++) {
+             if (audio_udp_started[i]) {
+                 pthread_join(core->source_audio_stream[i].udp_source_thread_id, NULL);
+                 audio_udp_started[i] = 0;
+             }
+         }
+#endif
+#if defined(ENABLE_TRANSCODE)
+         destroy_transvideo_core(core);
+#endif
+         shutdown_sync_thread = 1;
+         if (frame_sync_thread_started) {
+             pthread_join(frame_sync_thread_id, NULL);
+             frame_sync_thread_started = 0;
+         }
+         sync_thread_running = 0;
+         pthread_mutex_lock(&sync_lock);
+         flush_synchronizer_locked(core);
+         pthread_mutex_unlock(&sync_lock);
          if (core->hlsmux) {
              hlsmux_destroy(core->hlsmux);
              core->hlsmux = NULL;
          }
+         stop_webdav_threads(core);
+         if (client_thread_started) {
+             // status_thread() leaves once source_running is cleared
+             pthread_join(client_thread_id, NULL);
+             client_thread_started = 0;
+         }
+         stop_signal_thread(core);
          destroy_fillet_core(core);
+         curl_global_cleanup();
          fprintf(stderr,"STATUS: LEAVING APPLICATION\n");
      }
 

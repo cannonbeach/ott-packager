@@ -23,12 +23,15 @@
 #if !defined(_TSDECODE_H_)
 #define _TSDECODE_H_
 
+#include <stdint.h>
+#include <sys/time.h>
+
 #define RECEIVE_TIMEOUT      1000
 #define MAX_PMT_PIDS         256
 #define MAX_ACTUAL_PIDS      65535
 #define MAX_PIDS             1024
 #define MAX_DATA_STREAMS     16384
-#define MAX_BUFFER_SIZE      4096*1024
+#define MAX_BUFFER_SIZE      (4096*1024)
 #define MAX_TABLE_SIZE       1024
 #define MAX_ERROR_SIZE       1024
 #define MAX_STREAMS          64
@@ -214,6 +217,11 @@ typedef struct _pat_table_struct_ {
      int pmt_table_pid[MAX_PMT_PIDS];
 } pat_table_struct;
 
+// which samples a source passes on (transport_data_struct.media_filter)
+#define TS_MEDIA_ALL       0
+#define TS_MEDIA_VIDEO     1  // video, scte35 and everything else that is not audio
+#define TS_MEDIA_AUDIO     2  // audio only
+
 typedef struct _transport_data_struct_ {
      pat_table_struct master_pat_table;
      pmt_table_struct master_pmt_table[MAX_PMT_PIDS];
@@ -254,6 +262,7 @@ typedef struct _transport_data_struct_ {
      int eit3_present;
      int first_frame_intra;
      int source;
+     int media_filter;      // TS_MEDIA_ALL (0), TS_MEDIA_VIDEO or TS_MEDIA_AUDIO
 } transport_data_struct;
 
 #if defined(__cplusplus)
@@ -263,6 +272,7 @@ extern "C" {
     void register_frame_callback(int (*cbfn)(uint8_t *sample, int sample_size, int sample_type, uint32_t sample_flags, int64_t pts, int64_t dts, int64_t last_pcr, int source, int sub_source, char *lang_tag, void *context), void *context);
     void register_message_callback(int (*cbfn)(int p1,int64_t p2,int64_t p3,int64_t p4, int64_t p5, int source, void* context), void*context);
     int decode_packets(uint8_t *transport_packet_data, int packet_count, transport_data_struct *tsdata, int stream_select);
+    void free_transport_data(transport_data_struct *tsdata);
 
 #if defined(__cplusplus)
 }

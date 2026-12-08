@@ -52,8 +52,7 @@ void *udp_source_thread(void *context)
     transport_data_struct *tsdata;
     int udp_socket;
     int timeout_ms = 1000;
-    fd_set sockset;
-    uint8_t *udp_buffer;
+    uint8_t *udp_buffer = NULL;
     int udp_buffer_size;
     int i;
     int active_source_index;
@@ -69,6 +68,7 @@ void *udp_source_thread(void *context)
     int source_count;
     char udp_source_ipaddr[MAX_STR_SIZE];
     int udp_source_port = 0;
+    int media_filter;
 
     avudp = (udp_thread_data_struct*)context;
     fillet_app_struct *core = (fillet_app_struct*)avudp->core;
@@ -78,6 +78,7 @@ void *udp_source_thread(void *context)
             source_count);
     snprintf(udp_source_ipaddr, MAX_STR_SIZE-1, "%s", avudp->udp_source_ipaddr);
     udp_source_port = avudp->udp_source_port;
+    media_filter = avudp->media_filter;
     free(avudp);
     avudp = NULL;
 
@@ -86,9 +87,16 @@ void *udp_source_thread(void *context)
 
     udp_buffer = (uint8_t*)malloc(MAX_UDP_BUFFER_READ);
     udp_buffer_size = MAX_UDP_BUFFER_READ;
-    tsdata = (transport_data_struct*)malloc(sizeof(transport_data_struct));
-
-    memset(tsdata, 0, sizeof(transport_data_struct));
+    tsdata = (transport_data_struct*)calloc(1, sizeof(transport_data_struct));
+    if (!udp_buffer || !tsdata) {
+        pthread_mutex_unlock(&start_lock);
+        fprintf(stderr,"SESSION:%d SOURCE:%d (TSRECEIVE) ERROR: out of memory\n", core->session_id, source_count);
+        syslog(LOG_ERR,"SESSION:%d SOURCE:%d (TSRECEIVE) ERROR: out of memory\n", core->session_id, source_count);
+        free(udp_buffer);
+        free(tsdata);
+        core->source_running = 0;
+        return NULL;
+    }
 
     for (i = 0; i< MAX_ACTUAL_PIDS; i++) {
          tsdata->initial_pcr_base[i] = -1;
@@ -97,6 +105,7 @@ void *udp_source_thread(void *context)
     tsdata->pat_version_number = -1;
     tsdata->pat_transport_stream_id = -1;
     tsdata->source = source_count;
+    tsdata->media_filter = media_filter;
     core->input_signal = 0;
     core->source_interruptions = 0;
 
@@ -158,7 +167,7 @@ void *udp_source_thread(void *context)
         }
 
         if (no_signal_counter >= 3) {
-            if (udp_socket > 0) {
+            if (udp_socket >= 0) {
                 socket_udp_close(udp_socket);
             }
             udp_socket = socket_udp_open(core->fillet_video_input[source_count-1].interface,  // interface is the same for video and audio
@@ -169,7 +178,15 @@ void *udp_source_thread(void *context)
             continue;
         }
 
-        anysignal = socket_udp_ready(udp_socket, timeout_ms, &sockset);
+        anysignal = socket_udp_ready(udp_socket, timeout_ms);
+        if (anysignal < 0) {
+            // socket error - force a reopen on the next pass
+            syslog(LOG_WARNING,"SESSION:%d (TSRECEIVE) WARNING: SOCKET ERROR ON %s:%d - REOPENING\n",
+                   core->session_id, udp_source_ipaddr, udp_source_port);
+            no_signal_counter = 3;
+            usleep(100000);
+            continue;
+        }
         if (anysignal == 0) {
             syslog(LOG_WARNING,"SESSION:%d (TSRECEIVE) WARNING: NO SOURCE SIGNAL PRESENT (SOCKET:%d) %s:%d:%s (%ld)\n",
                    core->session_id,
@@ -209,9 +226,12 @@ void *udp_source_thread(void *context)
             continue;
         }
 
-        if (FD_ISSET(udp_socket, &sockset)) {
+        {
+            // drain what is already queued (bounded) before polling again -
+            // one poll()+recvfrom() pair per 1316 byte datagram is a lot of syscalls
+            int reads = 0;
             int bytes = socket_udp_read(udp_socket, udp_buffer, udp_buffer_size);
-            if (bytes > 0) {
+            while (bytes > 0) {
                 no_signal_counter = 0;
                 int total_packets = bytes / 188;
                 if (total_packets > 0) {
@@ -230,15 +250,23 @@ void *udp_source_thread(void *context)
                     core->input_signal = 1;
                     decode_packets(udp_buffer, total_packets, tsdata, core->cd->stream_select);
                 }
+                reads++;
+                if (reads >= 64 || !core->source_running) {
+                    break;
+                }
+                bytes = socket_udp_read_nowait(udp_socket, udp_buffer, udp_buffer_size);
             }
         }
     }
 
 _cleanup_udp_source_thread:
-    if (udp_socket > 0) {
+    if (udp_socket >= 0) {
         socket_udp_close(udp_socket);
     }
-    free(tsdata);
+    free_transport_data(tsdata);   // also frees the per-pid PES buffers
+    tsdata = NULL;
+    free(udp_buffer);              // was leaked
+    udp_buffer = NULL;
 
     return NULL;
 }

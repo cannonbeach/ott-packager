@@ -28,6 +28,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <syslog.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -43,10 +44,10 @@
 #define MAX_FORMATTED_TIME 128
 #define MAX_HOSTNAME_SIZE 128
 
-static volatile int signal_thread_running = 0;
+static atomic_int signal_thread_running = 0;
+static int signal_thread_started = 0;
 static pthread_t signal_thread_id;
-static char *response_buffer = NULL;
-static char *error_buffer = NULL;
+static char *response_buffer = NULL;   // only used by signal_thread
 static void *signal_thread(void *context);
 
 int64_t time_difference(struct timespec *now, struct timespec *start)
@@ -69,19 +70,44 @@ int64_t time_difference(struct timespec *now, struct timespec *start)
 
 int start_signal_thread(fillet_app_struct *core)
 {
-    signal_thread_running = 1;
+    if (signal_thread_started) {
+        return 0;
+    }
     response_buffer = (char*)malloc(MAX_SIGNAL_RESPONSE_SIZE);
-    error_buffer = (char*)malloc(MAX_SIGNAL_RESPONSE_SIZE);
-    pthread_create(&signal_thread_id, NULL, signal_thread, (void*)core);
+    if (!response_buffer) {
+        syslog(LOG_ERR,"SESSION:%d (SIGNAL) ERROR: out of memory, signaling disabled\n", core->session_id);
+        return -1;
+    }
+    signal_thread_running = 1;
+    if (pthread_create(&signal_thread_id, NULL, signal_thread, (void*)core) != 0) {
+        syslog(LOG_ERR,"SESSION:%d (SIGNAL) ERROR: unable to start signal thread\n", core->session_id);
+        signal_thread_running = 0;
+        free(response_buffer);
+        response_buffer = NULL;
+        return -1;
+    }
+    signal_thread_started = 1;
     return 0;
 }
 
 int stop_signal_thread(fillet_app_struct *core)
 {
+    dataqueue_message_struct *msg;
+
     signal_thread_running = 0;
-    pthread_join(signal_thread_id, NULL);
+    if (signal_thread_started) {
+        pthread_join(signal_thread_id, NULL);
+        signal_thread_started = 0;
+    }
     free(response_buffer);
-    free(error_buffer);
+    response_buffer = NULL;
+
+    // return anything still queued to the pool
+    if (core && core->signal_queue) {
+        while ((msg = (dataqueue_message_struct*)dataqueue_take_back(core->signal_queue)) != NULL) {
+            memory_return(core->fillet_msg_pool, msg);
+        }
+    }
     return 0;
 }
 
@@ -95,8 +121,12 @@ int send_signal(fillet_app_struct *core, int signal_type, const char *message)
         snprintf(msg->smallbuf, MAX_SMALLBUF_SIZE-1, "%s", message);
         dataqueue_put_front(core->signal_queue, msg);
     } else {
-        fprintf(stderr,"fatal error: unable to generate signal!\n");
-        exit(-1);
+        // signals are informational - dropping one is better than taking the
+        // whole process down (exit() from a worker thread also runs the atexit
+        // handlers while the other threads are still using everything)
+        syslog(LOG_ERR,"SESSION:%d (SIGNAL) ERROR: unable to generate signal %d (message pool exhausted)\n",
+               core->session_id, signal_type);
+        return -1;
     }
     return 0;
 }
@@ -115,9 +145,15 @@ void signal_management_interface(fillet_app_struct *core, char *signal_buffer, i
     if (strlen(core->cd->management_server) > 0) {
         signal_count++;
     }
-    fprintf(stderr,"\n\n\nSENDING SIGNAL TO MANAGEMENT INTERFACE\n\n\n");
+    if (core->cd->verbose) {
+        fprintf(stderr,"SENDING SIGNAL TO MANAGEMENT INTERFACE\n");
+    }
     for (i = 0; i < signal_count; i++) {
         curl = curl_easy_init();
+        if (!curl) {
+            syslog(LOG_ERR,"SESSION:%d (SIGNAL) ERROR: curl_easy_init failed\n", core->session_id);
+            continue;
+        }
         optional_data = curl_slist_append(optional_data, "Content-Type: application/json");
         optional_data = curl_slist_append(optional_data, "Expect:");
 
@@ -148,10 +184,12 @@ void signal_management_interface(fillet_app_struct *core, char *signal_buffer, i
             syslog(LOG_ERR,"SESSION:%d (RESTFUL) FATAL ERROR: UNABLE TO PROVIDE STATUS INFO\n",
                    core->session_id);
         }
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, (long*)&http_code);
-        fprintf(stderr,"SESSION:%d (RESTFUL) STATUS: HTTPCODE:%lu\n",
-                core->session_id,
-                (long)http_code);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        if (core->cd->verbose || http_code != 200) {
+            fprintf(stderr,"SESSION:%d (RESTFUL) STATUS: HTTPCODE:%ld\n",
+                    core->session_id,
+                    http_code);
+        }
         curl_easy_cleanup(curl);
         curl_slist_free_all(optional_data);
         optional_data = NULL;
@@ -166,6 +204,9 @@ int send_direct_error(fillet_app_struct *core, int signal_type, const char *mess
     int64_t id = (int64_t)core->cd->identity;
     char node_hostname[MAX_HOSTNAME_SIZE];
     int nodeerr;
+    // local buffer: this is called from many threads (often right before
+    // _Exit) and the old shared static buffer was raced and freed at shutdown
+    char error_buffer[MAX_SIGNAL_RESPONSE_SIZE];
 
     memset(node_hostname,0,sizeof(node_hostname));
 
@@ -215,7 +256,7 @@ void *signal_thread(void *context)
             usleep(100000);
             msg = (dataqueue_message_struct*)dataqueue_take_back(core->signal_queue);
         }
-        if (signal_thread_running) {
+        if (msg && signal_thread_running) {
             time_t currenttime;
             struct tm currentUTC;
             char formattedtime[MAX_FORMATTED_TIME];

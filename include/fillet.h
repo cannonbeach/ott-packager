@@ -55,10 +55,10 @@
 #define MAX_FRAME_DATA_SYNC_VIDEO  1024
 #define MAX_MUX_SOURCES            10
 #define MAX_TRANS_OUTPUTS          MAX_VIDEO_SOURCES
-#define MAX_VIDEO_MUX_BUFFER       1024*1024*4
-#define MAX_AUDIO_MUX_BUFFER       1024*64
-#define MAX_VIDEO_PES_BUFFER       1024*1024*4
-#define MAX_TEXT_BUFFER            1024*1024
+#define MAX_VIDEO_MUX_BUFFER       (1024*1024*4)
+#define MAX_AUDIO_MUX_BUFFER       (1024*64)
+#define MAX_VIDEO_PES_BUFFER       (1024*1024*4)
+#define MAX_TEXT_BUFFER            (1024*1024)
 #define MAX_WINDOW_SIZE            25
 #define MIN_WINDOW_SIZE            3
 #define DEFAULT_WINDOW_SIZE        5
@@ -76,7 +76,7 @@
 #define AV_SYNC_TRIGGER_LEVEL      30
 
 #define MAX_MSG_BUFFERS                   8192
-#define MAX_FRAME_BUFFERS                 (MAX_FRAME_DATA_SYNC_VIDEO+MAX_FRAME_DATA_SYNC_AUDIO)*2
+#define MAX_FRAME_BUFFERS                 ((MAX_FRAME_DATA_SYNC_VIDEO+MAX_FRAME_DATA_SYNC_AUDIO)*2)
 #define MAX_VIDEO_COMPRESSED_BUFFERS      4096
 #define MAX_VIDEO_COMPRESSED_BUFFER_SIZE  0
 #define MAX_AUDIO_COMPRESSED_BUFFERS      4096
@@ -222,6 +222,7 @@ typedef struct _config_options_struct_ {
     int              enable_webvtt;
 
     int              stream_select;
+    int              verbose;          // set by --verbose, gates per-frame diagnostics
 #if defined(ENABLE_TRANSCODE)
     int                           num_outputs;
     trans_video_output_struct     transvideo_info[MAX_TRANS_OUTPUTS];

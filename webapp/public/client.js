@@ -252,7 +252,7 @@ scan_button_transcode.addEventListener('click', function(e) {
 
     console.log(JSON.parse(postdata));
 
-    const url = "/api/v1/scan?address="+ipaddr_primary+"&intf="+inputinterface1;
+    const url = "/api/v1/scan?address="+encodeURIComponent(ipaddr_primary)+"&intf="+encodeURIComponent(inputinterface1);
 
     fetch(url,{method: 'POST'})
         .then(function(response) {
@@ -262,7 +262,7 @@ scan_button_transcode.addEventListener('click', function(e) {
                 // set back to the original text
                 scan_button_transcode.innerText = 'Scan Sources';
 
-                const scan_data_url = "/api/v1/get_scan_data?address="+ipaddr_primary+"&intf="+inputinterface1;
+                const scan_data_url = "/api/v1/get_scan_data?address="+encodeURIComponent(ipaddr_primary)+"&intf="+encodeURIComponent(inputinterface1);
                 fetch(scan_data_url,{method: 'GET'})
                     .then(response => {
                         if (response.ok) {
@@ -292,7 +292,7 @@ scan_button_transcode.addEventListener('click', function(e) {
                                 console.log("prop: " + parsedJSON.sources[s]);
                                 var opt = document.createElement('option');
                                 opt.value = s;
-                                opt.innerHTML = parsedJSON.sources[s];
+                                opt.textContent = parsedJSON.sources[s];
                                 select.appendChild(opt);
                             }
                             select.style.visibility = 'visible';
@@ -303,6 +303,7 @@ scan_button_transcode.addEventListener('click', function(e) {
             throw new Error('scan request failed.');
         })
         .catch(function(error) {
+            scan_button_transcode.innerText = 'Scan Sources';
             console.log(error);
         });
 
@@ -352,11 +353,11 @@ submit_button_repackage.addEventListener('click', function(e) {
     var videosources = document.getElementById("repackage_videosources").value;
     var audiosources = document.getElementById("repackage_audiosources").value;
     var inputinterface = document.getElementById("repackage_inputinterface").value;
-    var enablehls = document.getElementById("repackage_enablehls").value;
-    var enabledash = document.getElementById("repackage_enabledash").value;
+    var enablehls = document.getElementById("repackage_enablehls").checked;
+    var enabledash = document.getElementById("repackage_enabledash").checked;
     var windowsize = document.getElementById("repackage_windowsize").value;
     var segmentsize = document.getElementById("repackage_segmentsize").value;
-    var enablescte35 = document.getElementById("repackage_enablescte35").value;
+    var enablescte35 = document.getElementById("repackage_enablescte35").checked;
 
     var source_video1 = document.getElementById("repackage_source_video1").value;
     var source_video2 = document.getElementById("repackage_source_video2").value;
@@ -454,11 +455,11 @@ submit_button_repackage.addEventListener('click', function(e) {
         obj.audiosources = audiosources;
         obj.inputinterface = inputinterface;
 
-        obj.enablehls = enablehls;
-        obj.enabledash = enabledash;
+        obj.enablehls = enablehls ? 'on' : 'off';
+        obj.enabledash = enabledash ? 'on' : 'off';
         obj.windowsize = windowsize;
         obj.segmentsize = segmentsize;
-        obj.enablescte35 = enablescte35;
+        obj.enablescte35 = enablescte35 ? 'on' : 'off';
 
         obj.source_video1 = source_video1;
         obj.source_video2 = source_video2;
@@ -494,11 +495,14 @@ submit_button_repackage.addEventListener('click', function(e) {
         };
 
         fetch(url, requestinfo)
-            .then(function(data) {
-                console.log('Request success: ', data);
+            .then(function(response) {
+                if (!response.ok) {
+                    alert("Unable to save the new service!");
+                }
                 window.location.reload(true);
-            }).then(function(error) {
+            }).catch(function(error) {
                 console.log('Request failure: ', error);
+                alert("Unable to save the new service!");
             });
     } else {
         alert("Invalid Configuration!");
@@ -516,31 +520,31 @@ submit_button_transcode.addEventListener('click', function(e) {
     var inputinterface1 = document.getElementById("inputinterface1").value;
     var ipaddr_backup = document.getElementById("ipaddr_backup").value;
     var inputinterface2 = document.getElementById("inputinterface2").value;
-    var enablehls = document.getElementById("enablehls").value;
-    var enabledash = document.getElementById("enabledash").value;
+    var enablehls = document.getElementById("enablehls").checked;
+    var enabledash = document.getElementById("enabledash").checked;
     var windowsize = document.getElementById("windowsize").value;
     var segmentsize = document.getElementById("segmentsize").value;
-    var enablescte35 = document.getElementById("enablescte35").value;
+    var enablescte35 = document.getElementById("enablescte35").checked;
     var videocodec = document.getElementById("videocodec").value;
     var videoquality = document.getElementById("videoquality").value;
     var gpuselect = document.getElementById("gpuselect").value;
     var audiosources = document.getElementById("audiosources").value;
-    var enablestereo = document.getElementById("enablestereo").value;
+    var enablestereo = document.getElementById("enablestereo").checked;
     var audiobitrate = document.getElementById("audiobitrate").value;
 
-    var outputenabled1 = document.getElementById("outputenabled1").value;
+    var outputenabled1 = document.getElementById("outputenabled1").checked;
     var outputresolution1 = document.getElementById("outputresolution1").value;
     var video_bitrate1 = document.getElementById("video_bitrate1").value;
 
-    var outputenabled2 = document.getElementById("outputenabled2").value;
+    var outputenabled2 = document.getElementById("outputenabled2").checked;
     var outputresolution2 = document.getElementById("outputresolution2").value;
     var video_bitrate2 = document.getElementById("video_bitrate2").value;
 
-    var outputenabled3 = document.getElementById("outputenabled3").value;
+    var outputenabled3 = document.getElementById("outputenabled3").checked;
     var outputresolution3 = document.getElementById("outputresolution3").value;
     var video_bitrate3 = document.getElementById("video_bitrate3").value;
 
-    var outputenabled4 = document.getElementById("outputenabled4").value;
+    var outputenabled4 = document.getElementById("outputenabled4").checked;
     var outputresolution4 = document.getElementById("outputresolution4").value;
     var video_bitrate4 = document.getElementById("video_bitrate4").value;
 
@@ -565,6 +569,12 @@ submit_button_transcode.addEventListener('click', function(e) {
     } else if (windowsize_int <= 0 || windowsize_int >= 30) {
         safe = 2;
         console.log('windowsize is outside of limits');
+    }
+
+    var segmentsize_int = parseInt(segmentsize);
+    if (isNaN(segmentsize_int) || segmentsize_int < 1 || segmentsize_int > 60) {
+        safe = 8;
+        console.log('segmentsize is outside of limits');
     }
 
     if (sourcename == "") {
@@ -601,28 +611,28 @@ submit_button_transcode.addEventListener('click', function(e) {
     if (outputenabled1 == true) {
         var vb1 = parseInt(video_bitrate1);
         if (vb1 <= 50 || vb1 >= 15000 || isNaN(vb1)) {
-            safe = 6;
+            safe = 7;
             console.log('invalid output bitrate');
         }
     }
     if (outputenabled2 == true) {
         var vb2 = parseInt(video_bitrate2);
         if (vb2 <= 50 || vb2 >= 15000 || isNaN(vb2)) {
-            safe = 6;
+            safe = 7;
             console.log('invalid output bitrate');
         }
     }
     if (outputenabled3 == true) {
         var vb3 = parseInt(video_bitrate3);
         if (vb3 <= 50 || vb3 >= 15000 || isNaN(vb3)) {
-            safe = 6;
+            safe = 7;
             console.log('invalid output bitrate');
         }
     }
     if (outputenabled4 == true) {
         var vb4 = parseInt(video_bitrate4);
         if (vb4 <= 50 || vb4 >= 15000 || isNaN(vb4)) {
-            safe = 6;
+            safe = 7;
             console.log('invalid output bitrate');
         }
     }
@@ -648,34 +658,35 @@ submit_button_transcode.addEventListener('click', function(e) {
             obj.selectedstream1 = '0';
         }
 
-        obj.enablehls = enablehls;
-        obj.enabledash = enabledash;
+        obj.enablehls = enablehls ? 'on' : 'off';
+        obj.enabledash = enabledash ? 'on' : 'off';
         obj.windowsize = windowsize;
         obj.segmentsize = segmentsize;
 
-        obj.enablescte35 = enablescte35;
+        obj.enablescte35 = enablescte35 ? 'on' : 'off';
         obj.videocodec = videocodec;
         obj.videoquality = videoquality;
-        obj.gpuselet = gpuselect;
+        obj.gpuselect = gpuselect;
         obj.audiosources = audiosources;
-        obj.enablestereo = enablestereo;
+        obj.enablestereo = enablestereo ? 'on' : 'off';
         obj.audiobitrate = audiobitrate;
 
-        obj.outputenabled1 = outputenabled1;
+        // the server builds the output ladder from the outputs that have a bitrate
+        obj.outputenabled1 = outputenabled1 ? 'on' : 'off';
         obj.outputresolution1 = outputresolution1;
-        obj.video_bitrate1 = video_bitrate1;
+        obj.video_bitrate1 = outputenabled1 ? video_bitrate1 : '';
 
-        obj.outputenabled2 = outputenabled2;
+        obj.outputenabled2 = outputenabled2 ? 'on' : 'off';
         obj.outputresolution2 = outputresolution2;
-        obj.video_bitrate2 = video_bitrate2;
+        obj.video_bitrate2 = outputenabled2 ? video_bitrate2 : '';
 
-        obj.outputenabled3 = outputenabled3;
+        obj.outputenabled3 = outputenabled3 ? 'on' : 'off';
         obj.outputresolution3 = outputresolution3;
-        obj.video_bitrate3 = video_bitrate3;
+        obj.video_bitrate3 = outputenabled3 ? video_bitrate3 : '';
 
-        obj.outputenabled4 = outputenabled4;
+        obj.outputenabled4 = outputenabled4 ? 'on' : 'off';
         obj.outputresolution4 = outputresolution4;
-        obj.video_bitrate4 = video_bitrate4;
+        obj.video_bitrate4 = outputenabled4 ? video_bitrate4 : '';
 
         obj.manifestdirectory = manifestdirectory;
         obj.hlsmanifest = hlsmanifest;
@@ -702,11 +713,14 @@ submit_button_transcode.addEventListener('click', function(e) {
         };
 
         fetch(url, requestinfo)
-            .then(function(data) {
-                console.log('Request success: ', data);
+            .then(function(response) {
+                if (!response.ok) {
+                    alert("Unable to save the new service!");
+                }
                 window.location.reload(true);
-            }).then(function(error) {
+            }).catch(function(error) {
                 console.log('Request failure: ', error);
+                alert("Unable to save the new service!");
             });
 
     } else {
@@ -720,6 +734,10 @@ submit_button_transcode.addEventListener('click', function(e) {
             alert("Invalid output stream combination!");
         } else if (safe == 6) {
             alert("HEVC and TS based HLS invalid combination!");
+        } else if (safe == 7) {
+            alert("Invalid output bitrate (51 to 14999 kbps)!");
+        } else if (safe == 8) {
+            alert("Bad Segment Size Specified!");
         }
     }
 });
@@ -729,6 +747,8 @@ abort_button_transcode.addEventListener('click', function(e) {
 
     document.getElementById("controlpage").style.display = "block";
     document.getElementById("statuspage").style.display = "block";
+    document.getElementById("cpusystempage").style.display = "block";
+    document.getElementById("gpusystempage").style.display = "block";
     document.getElementById("newtranscodesourcepage").style.display = "none";
     document.getElementById("newrepackagesourcepage").style.display = "none";
     alert("Aborted! Changes Not Saved!");
@@ -739,6 +759,8 @@ abort_button_repackage.addEventListener('click', function(e) {
 
     document.getElementById("controlpage").style.display = "block";
     document.getElementById("statuspage").style.display = "block";
+    document.getElementById("cpusystempage").style.display = "block";
+    document.getElementById("gpusystempage").style.display = "block";
     document.getElementById("newtranscodesourcepage").style.display = "none";
     document.getElementById("newrepackagesourcepage").style.display = "none";
     alert("Aborted! Changes Not Saved!");
@@ -848,14 +870,24 @@ scan_button_repackage.addEventListener('click', function(e) {
 });
 */
 
+// called once for every service status answer - reload the thumbnails at most
+// every two seconds instead of (services x thumbnails) times a second
+var last_image_update = 0;
+
 function trigger_image_update()
 {
-    var images = document.getElementsByTagName('img');
+    var now = Date.now();
+    if (now - last_image_update < 2000) {
+        return;
+    }
+    last_image_update = now;
+
+    var images = document.getElementsByClassName('thumbnail-img');
 
     for (var i = 0; i < images.length; i++) {
         var img = images[i];
 
-        if (img.src.length >= 0 & img.id != 'idImageNoTimestamp') {
+        if (img.src.length >= 0 && img.id != 'idImageNoTimestamp') {
             var d = new Date;
             var http = img.src;
             if (http.indexOf("?=") != -1) {
@@ -901,8 +933,8 @@ function request_service_status(service)
                 stopButton.disabled = true;
                 resetButton.disabled = true;
                 startButton.disabled = true;
-                document.getElementById(elementname_active).innerHTML = '<p style="color:red">WAITING</p>';
-                document.getElementById(elementname_uptime).innerHTML = '<p style="color:grey">N/A</p>';
+                document.getElementById(elementname_active).innerHTML = '<p class="state-error">WAITING</p>';
+                document.getElementById(elementname_uptime).innerHTML = '<p class="state-idle">N/A</p>';
                 return Promise.reject('error: unable to get service update: '+service);
             }
         })
@@ -930,11 +962,11 @@ function request_service_status(service)
                     input_string += '<p>Source IP is '+service_words.source_ip+'<br>Interface is '+service_words.input_interface+'<br><br>Input bitrate 0 kbps</p>';
                     input_string += '<p>Video is [INACTIVE] - 0x0 @ 0 fps<br>';
                     input_string += 'Audio is [INACTIVE] @ 0 channels @ 0 Hz<br></p>';
-                    document.getElementById(elementname_active).innerHTML = '<p style="color:grey">INACTIVE</p>';
-                    document.getElementById(elementname_uptime).innerHTML = '<p style="color:grey">N/A</p>';
+                    document.getElementById(elementname_active).innerHTML = '<p class="state-idle">INACTIVE</p>';
+                    document.getElementById(elementname_uptime).innerHTML = '<p class="state-idle">N/A</p>';
                     document.getElementById(elementname_source).innerHTML = input_string;
-                    document.getElementById(elementname_output).innerHTML = '<p style="color:grey">SERVICE IS NOT ACTIVE<p>';
-                    document.getElementById(elementname_status).innerHTML = '<p style="color:grey">SERVICE IS NOT ACTIVE<p>';
+                    document.getElementById(elementname_output).innerHTML = '<p class="state-idle">SERVICE IS NOT ACTIVE<p>';
+                    document.getElementById(elementname_status).innerHTML = '<p class="state-idle">SERVICE IS NOT ACTIVE<p>';
                     stopButton.disabled = true;
                     resetButton.disabled = true;
                     startButton.disabled = false;
@@ -978,11 +1010,11 @@ function request_service_status(service)
 
                     //input_string += '<p>Video is [INACTIVE] - 0x0 @ 0 fps<br>';
                     //input_string += 'Audio is [INACTIVE] @ 0 channels @ 0 Hz<br></p>';
-                    document.getElementById(elementname_active).innerHTML = '<p style="color:grey">INACTIVE</p>';
-                    document.getElementById(elementname_uptime).innerHTML = '<p style="color:grey">N/A</p>';
+                    document.getElementById(elementname_active).innerHTML = '<p class="state-idle">INACTIVE</p>';
+                    document.getElementById(elementname_uptime).innerHTML = '<p class="state-idle">N/A</p>';
                     document.getElementById(elementname_source).innerHTML = input_string;
-                    document.getElementById(elementname_output).innerHTML = '<p style="color:grey">SERVICE IS NOT ACTIVE<p>';
-                    document.getElementById(elementname_status).innerHTML = '<p style="color:grey">SERVICE IS NOT ACTIVE<p>';
+                    document.getElementById(elementname_output).innerHTML = '<p class="state-idle">SERVICE IS NOT ACTIVE<p>';
+                    document.getElementById(elementname_status).innerHTML = '<p class="state-idle">SERVICE IS NOT ACTIVE<p>';
                     stopButton.disabled = true;
                     resetButton.disabled = true;
                     startButton.disabled = false;
@@ -1010,16 +1042,16 @@ function request_service_status(service)
                 var video_frames = service_words.video_frames;
 
                 if (input_signal == 1) {
-                    var active_string = '<p style="color:green">INGESTING</p>';
+                    var active_string = '<p class="state-ok">INGESTING</p>';
                     if (transcoding == 1) {
-                        active_string += '<p style="color:blue">TRANSCODE</p>';
+                        active_string += '<p class="state-info">TRANSCODE</p>';
                     } else {
-                        active_string += '<p style="color:blue">REPACKAGE</p>';
+                        active_string += '<p class="state-info">REPACKAGE</p>';
                     }
                     document.getElementById(elementname_active).innerHTML = active_string;
                     document.getElementById(elementname_uptime).innerHTML = '<p>'+toHHMMSS(service_words.uptime)+'</p>';
                 } else {
-                    document.getElementById(elementname_active).innerHTML = '<p style="color:red">NO SIGNAL</p>';
+                    document.getElementById(elementname_active).innerHTML = '<p class="state-error">NO SIGNAL</p>';
                     document.getElementById(elementname_uptime).innerHTML = '<p>'+toHHMMSS(service_words.uptime)+'</p>';
                 }
                 var input_string = '';
@@ -1212,17 +1244,17 @@ function request_service_status(service)
                     }
                     input_string += '</p>';
 
-                    //document.getElementById(elementname_active).innerHTML = '<p style="color:grey">INACTIVE</p>';
-                    //document.getElementById(elementname_uptime).innerHTML = '<p style="color:grey">N/A</p>';
+                    //document.getElementById(elementname_active).innerHTML = '<p class="state-idle">INACTIVE</p>';
+                    //document.getElementById(elementname_uptime).innerHTML = '<p class="state-idle">N/A</p>';
                     document.getElementById(elementname_source).innerHTML = input_string;
 
                     output_string = '<p>Window is '+service_words.window_size+' segments <br>Segment size '+service_words.segment_length+' seconds</p>';
 
                     if (service_words.hls_active) {
-                        output_string += '<p style="color:green">HLS ACTIVE<p>';
+                        output_string += '<p class="state-ok">HLS ACTIVE<p>';
                     }
                     if (service_words.dash_active) {
-                        output_string += '<p style="color:green">MP4 ACTIVE<p>';
+                        output_string += '<p class="state-ok">MP4 ACTIVE<p>';
                     }
 
                     document.getElementById(elementname_output).innerHTML = output_string;
@@ -1234,7 +1266,7 @@ function request_service_status(service)
                     status_string += 'Current Audio Time: '+service_words.current_audio_time+'<br>';
                     status_string += '</p>';
 
-                    status_string += '<p style="color:green">SERVICE IS ACTIVE<p>';
+                    status_string += '<p class="state-ok">SERVICE IS ACTIVE<p>';
                     document.getElementById(elementname_status).innerHTML = status_string;
                 }
 

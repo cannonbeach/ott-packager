@@ -1,7 +1,13 @@
-#FROM ubuntu:20.04
-#FROM nvidia/cuda:11.2.2-runtime-ubuntu18.04
-#FROM nvidia/cuda:10.2-runtime-ubuntu16.04
-FROM nvidia/cuda:11.1.1-runtime-ubuntu20.04
+# legacy single binary image (used by buildinstall.sh)
+# see docker_transcode/Dockerfile for the notes on the base image and NVENC
+ARG UBUNTU_VERSION=24.04
+FROM ubuntu:${UBUNTU_VERSION}
 LABEL maintainer="cannonbeachgoonie@gmail.com"
-RUN apt-get update && apt-get upgrade -y && apt-get install -y apt-utils && apt-get install -y net-tools && apt-get install -y iputils-ping && apt-get install -y libnuma1 && apt-get install -y libssl-dev && apt-get install -y tcpdump
-ADD fillet /usr/bin/fillet
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+RUN apt-get update && \
+    apt-get -y upgrade && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        net-tools iputils-ping tcpdump ca-certificates zlib1g libnuma1 libatomic1 libstdc++6 && \
+    rm -rf /var/lib/apt/lists/*
+COPY fillet /usr/bin/fillet

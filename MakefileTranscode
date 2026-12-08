@@ -8,7 +8,10 @@ LIB=libfillet_transcode.a
 BASELIBS=
 
 ENABLE_TRANSCODE=1
-ENABLE_GPU=1
+# NVENC build by default - "make -f MakefileTranscode ENABLE_GPU=" builds the x264/x265 version
+ENABLE_GPU?=1
+# FFmpeg 9.1 source tree built in place by setuptranscode.sh
+FFMPEG_DIR?=./cbffmpeg
 
 ifneq ("$(wildcard ./cbfdkaac/.libs/libfdk-aac.a)","")
 	FILE_EXISTS = 1
@@ -18,31 +21,34 @@ else
 endif
 
 CFLAGS += -DENABLE_TRANSCODE
-BASELIBS += ./cbffmpeg/libavfilter/libavfilter.a \
-            ./cbffmpeg/libavformat/libavformat.a \
-            ./cbffmpeg/libswscale/libswscale.a \
-            ./cbffmpeg/libavcodec/libavcodec.a \
-            ./cbffmpeg/libavutil/libavutil.a \
-            ./cbffmpeg/libswresample/libswresample.a \
+BASELIBS += $(FFMPEG_DIR)/libavfilter/libavfilter.a \
+            $(FFMPEG_DIR)/libavformat/libavformat.a \
+            $(FFMPEG_DIR)/libswscale/libswscale.a \
+            $(FFMPEG_DIR)/libavcodec/libavcodec.a \
+            $(FFMPEG_DIR)/libswresample/libswresample.a \
+            $(FFMPEG_DIR)/libavutil/libavutil.a \
             ./cbfdkaac/.libs/libfdk-aac.a \
             ./cblibcurl/./lib/.libs/libcurl.a
 INC += -I./cbfdkaac/libAACenc/include -I./cbfdkaac/libSYS/include
-INC += -I./x265_3.0/build/linux
 INC += -I./cblibcurl/include/curl
-INC += -I./cbffmpeg
+INC += -I$(FFMPEG_DIR)
 BASELIBS += -lz -lcrypto -lssl
 
 ifdef ENABLE_GPU
+        # NVENC is loaded at run time by FFmpeg (ffnvcodec/dlopen of the driver's
+        # libcuda and libnvidia-encode) - no CUDA toolkit or NPP libraries are linked.
+        # (libnpp was removed from FFmpeg 8+)
         CFLAGS += -DENABLE_GPU
-        BASELIBS += -L/usr/local/cuda-12.1/targets/x86_64-linux/lib -lnppig -lnppicc -lnppc -lnppidei -lnppif
 else
         ifdef ENABLE_TRANSCODE
+                INC += -I./cbx264 -I./x265_3.0/source -I./x265_3.0/build/linux
                 BASELIBS += ./cbx264/libx264.a \
                             ./x265_3.0/build/linux/libx265.a \
-                            -lnuma
+                            -lnuma -lstdc++
         endif
 endif
-BASELIBS += -ldl
+# FFmpeg 9.x static libraries also need libatomic
+BASELIBS += -latomic -ldl
 
 all: $(LIB) fillet_transcode
 

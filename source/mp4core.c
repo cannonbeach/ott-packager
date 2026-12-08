@@ -108,10 +108,18 @@ static int output_data(fragment_file_struct *fmp4, char *tag, int tag_size)
 
     data = (char*)fmp4->buffer + fmp4->buffer_offset;
 
+    size_t tag_len = strlen(tag);
+
+    // pascal style string: length byte + text, zero padded to tag_size.
+    // (used to memcpy tag_size-2 bytes out of the tag - a 30 byte read from
+    //  the 7 byte "FILLET" literal, which put junk into compressorname)
+    if (tag_len > (size_t)(tag_size - 1)) {
+        tag_len = (size_t)(tag_size - 1);
+    }
     memset(data, 0, tag_size);
-    *(data+0) = strlen(tag);
+    *(data+0) = (char)tag_len;
     data++;
-    memcpy(data, tag, tag_size-2);
+    memcpy(data, tag, tag_len);
 
     fmp4->buffer_offset += tag_size;
 
@@ -1175,8 +1183,9 @@ static int output_fmp4_mdat(fragment_file_struct *fmp4, track_struct *track_data
         buffer_offset += output_raw_data(fmp4, track_data->fragments[frag].fragment_buffer, track_data->fragments[frag].fragment_buffer_size);
         total_fragsize += track_data->fragments[frag].fragment_buffer_size;
         free(track_data->fragments[frag].fragment_buffer);
+        track_data->fragments[frag].fragment_buffer = NULL;
     }
-    fprintf(stderr,"writing fmp4 data: %ld\n", total_fragsize);
+    (void)total_fragsize;
 
     output32_raw(data, buffer_offset);
 
@@ -1196,12 +1205,13 @@ fragment_file_struct *fmp4_file_create(int media_type, int timescale, int lang_c
 
     fmp4->audio_media_type = media_type;
     fmp4->video_media_type = media_type;
-    fmp4->buffer = (uint8_t*)malloc(MAX_MP4_SIZE);
+    // calloc: zeroed lazily by the kernel instead of an explicit 16MB memset per file
+    fmp4->buffer = (uint8_t*)calloc(1, MAX_MP4_SIZE);
     if (!fmp4->buffer) {
         free(fmp4);
         return NULL;
     }
-    memset(fmp4->buffer, 0, MAX_MP4_SIZE);
+    fmp4->buffer_size = MAX_MP4_SIZE;
 
     fmp4->buffer_offset = 0;
     fmp4->next_track_id = 2;
@@ -1231,12 +1241,12 @@ fragment_file_struct *fmp4_file_create_youtube(int video_media_type, int audio_m
 
     fmp4->video_media_type = video_media_type;
     fmp4->audio_media_type = audio_media_type;
-    fmp4->buffer = (uint8_t*)malloc(MAX_MP4_SIZE);
+    fmp4->buffer = (uint8_t*)calloc(1, MAX_MP4_SIZE);
     if (!fmp4->buffer) {
         free(fmp4);
         return NULL;
     }
-    memset(fmp4->buffer, 0, MAX_MP4_SIZE);
+    fmp4->buffer_size = MAX_MP4_SIZE;
 
     fmp4->buffer_offset = 0;
     fmp4->next_track_id = 3;
@@ -1250,10 +1260,28 @@ fragment_file_struct *fmp4_file_create_youtube(int video_media_type, int audio_m
     return fmp4;
 }
 
+static void fmp4_free_pending_fragments(track_struct *track_data)
+{
+    int frag;
+    for (frag = 0; frag < track_data->fragment_count && frag < MAX_FRAGMENTS; frag++) {
+        free(track_data->fragments[frag].fragment_buffer);
+        track_data->fragments[frag].fragment_buffer = NULL;
+    }
+    track_data->fragment_count = 0;
+}
+
 int fmp4_file_finalize(fragment_file_struct *fmp4)
 {
+    int track;
+
     if (!fmp4) {
         return -1;
+    }
+
+    // fragments that were added but never written by fmp4_fragment_end()
+    // (discontinuity / shutdown) used to leak here
+    for (track = 0; track < MAX_TRACKS; track++) {
+        fmp4_free_pending_fragments(&fmp4->track_data[track]);
     }
 
     free(fmp4->buffer);
@@ -1271,8 +1299,52 @@ int fmp4_fragment_start(fragment_file_struct *fmp4)
     return 0;
 }
 
+// make sure the output buffer can hold styp+sidx+moof+mdat for this track.
+// The buffer used to be a fixed 16MB with no bounds checks at all, so a long
+// or high bitrate segment (e.g. 6s @ 25Mbps) overflowed the heap.
+static int fmp4_ensure_capacity(fragment_file_struct *fmp4, track_struct *track_data)
+{
+    int64_t needed = 64*1024;   // styp/sidx/moof/traf/tfhd/tfdt/mdat headers
+    int frag;
+
+    for (frag = 0; frag < track_data->fragment_count && frag < MAX_FRAGMENTS; frag++) {
+        needed += track_data->fragments[frag].fragment_buffer_size;
+        needed += 16;   // trun entry
+    }
+    if (needed > fmp4->buffer_size) {
+        int64_t new_size = needed + needed / 4;
+        uint8_t *new_buffer = (uint8_t*)realloc(fmp4->buffer, (size_t)new_size);
+        if (!new_buffer) {
+            fprintf(stderr,"MP4CORE: ERROR - unable to grow fragment buffer to %ld bytes\n", (long)new_size);
+            return -1;
+        }
+        fmp4->buffer = new_buffer;
+        fmp4->buffer_size = new_size;
+    }
+    return 0;
+}
+
 int fmp4_fragment_end(fragment_file_struct *fmp4, int64_t *sidx_time, int64_t *sidx_duration, double start_time, double frag_length, uint32_t sequence_number, int fragment_type)
 {
+    track_struct *track_to_write;
+
+    if (!fmp4) {
+        return -1;
+    }
+    if (fmp4->enable_youtube) {
+        track_to_write = (fragment_type == VIDEO_FRAGMENT) ?
+            &fmp4->track_data[fmp4->video_track_id-1] :
+            &fmp4->track_data[fmp4->audio_track_id-1];
+    } else {
+        track_to_write = &fmp4->track_data[0];
+    }
+    // (no pointers into fmp4->buffer are held across this call, so realloc is safe)
+    if (fmp4_ensure_capacity(fmp4, track_to_write) < 0) {
+        fmp4_free_pending_fragments(track_to_write);
+        fmp4->buffer_offset = 0;   // fmp4_get_fragment() returns an empty fragment
+        return -1;
+    }
+
     fmp4->buffer_offset = 0;
     fmp4->initial_offset = output_fmp4_styp(fmp4, fragment_type);
     if (fmp4->enable_youtube) {
@@ -1448,7 +1520,8 @@ static int replace_startcode_with_size_hevc(uint8_t *input_buffer, int input_buf
     int nal_type;
 
     while (read_pos < input_buffer_size) {
-        if (input_buffer[read_pos+0] == 0x00 &&
+        if (read_pos + 4 < input_buffer_size &&
+            input_buffer[read_pos+0] == 0x00 &&
             input_buffer[read_pos+1] == 0x00 &&
             input_buffer[read_pos+2] == 0x00 &&
             input_buffer[read_pos+3] == 0x01) {
@@ -1469,9 +1542,6 @@ static int replace_startcode_with_size_hevc(uint8_t *input_buffer, int input_buf
                 continue;
             }
 
-            if (nal_type == 32 || nal_type == 33 || nal_type == 34) {  // nal_type == 20
-                fprintf(stderr,"replace_startcode_with_size_hevc: nal_type=0x%x  pos=%d\n", nal_type, write_pos);
-            }
 
             saved_position = write_pos;
             *(sample_buffer+write_pos+0) = 0xf0;
@@ -1481,7 +1551,8 @@ static int replace_startcode_with_size_hevc(uint8_t *input_buffer, int input_buf
             parsing_sample = 1;
             read_pos += 4;
             write_pos += NALSIZE_SIZE;
-        } else if (input_buffer[read_pos+0] == 0x00 &&
+        } else if (read_pos + 3 < input_buffer_size &&
+                   input_buffer[read_pos+0] == 0x00 &&
                    input_buffer[read_pos+1] == 0x00 &&
                    input_buffer[read_pos+2] == 0x01) {
 
@@ -1501,9 +1572,7 @@ static int replace_startcode_with_size_hevc(uint8_t *input_buffer, int input_buf
                 continue;
             }
 
-            if (nal_type == 32 || nal_type == 33 || nal_type == 34) {
-                fprintf(stderr,"replace_startcode_with_size_hevc: nal_type=0x%x  pos=%d\n", nal_type, write_pos);
-            }
+
             saved_position = write_pos;
             *(sample_buffer+write_pos+0) = 0xf0;
             *(sample_buffer+write_pos+1) = 0x0d;
@@ -1540,7 +1609,8 @@ static int replace_startcode_with_size_h264(uint8_t *input_buffer, int input_buf
     int write_pos = 0;
 
     while (read_pos < input_buffer_size) {
-        if (input_buffer[read_pos+0] == 0x00 &&
+        if (read_pos + 4 < input_buffer_size &&
+            input_buffer[read_pos+0] == 0x00 &&
             input_buffer[read_pos+1] == 0x00 &&
             input_buffer[read_pos+2] == 0x00 &&
             input_buffer[read_pos+3] == 0x01) {
@@ -1566,9 +1636,7 @@ static int replace_startcode_with_size_h264(uint8_t *input_buffer, int input_buf
                 continue;
             }*/
 
-            if (nal_type == 7 || nal_type == 8 || nal_type == 5) {
-                fprintf(stderr,"replace_startcode_with_size_h264: nal_type=0x%x  pos=%d\n", nal_type, write_pos);
-            }
+
             saved_position = write_pos;
             *(sample_buffer+write_pos+0) = 0x00;
             *(sample_buffer+write_pos+1) = 0x00;
@@ -1577,7 +1645,8 @@ static int replace_startcode_with_size_h264(uint8_t *input_buffer, int input_buf
             parsing_sample = 1;
             read_pos += 4;
             write_pos += NALSIZE_SIZE;
-        } else if (input_buffer[read_pos+0] == 0x00 &&
+        } else if (read_pos + 3 < input_buffer_size &&
+                   input_buffer[read_pos+0] == 0x00 &&
                    input_buffer[read_pos+1] == 0x00 &&
                    input_buffer[read_pos+2] == 0x01) {
             int nal_type = input_buffer[read_pos+3] & 0x1f;
@@ -1603,9 +1672,7 @@ static int replace_startcode_with_size_h264(uint8_t *input_buffer, int input_buf
                 continue;
             }*/
 
-            if (nal_type == 7 || nal_type == 8 || nal_type == 5) {
-                fprintf(stderr,"replace_startcode_with_size_h264: nal_type=0x%x  pos=%d\n", nal_type, write_pos);
-            }
+
             saved_position = write_pos;
             *(sample_buffer+write_pos+0) = 0x00;
             *(sample_buffer+write_pos+1) = 0x00;
@@ -1646,17 +1713,25 @@ int fmp4_video_fragment_add(fragment_file_struct *fmp4,
     int updated_fragment_buffer_size;
 
     if (frag >= MAX_FRAGMENTS) {
-        fprintf(stderr,"MP4CORE: ERROR - EXCEEDED NUMBER OF VIDEO FRAGMENTS: %d!  VTID:%d\n", frag, vtid);
-        exit(0);
+        // drop the frame rather than exit() from inside the muxer thread
+        fprintf(stderr,"MP4CORE: ERROR - EXCEEDED NUMBER OF VIDEO FRAGMENTS: %d!  VTID:%d (dropping frame)\n", frag, vtid);
+        return -1;
+    }
+    if (!fragment_buffer || fragment_buffer_size <= 0) {
+        return -1;
     }
 
     if (frag == 0) {
         track_data->fragment_start_timestamp = fragment_timestamp * fmp4->timescale;
     }
 
-    new_frag = (uint8_t*)malloc(fragment_buffer_size*2);
-
-    memset(new_frag,0,fragment_buffer_size*2); // debugging
+    // worst case every 3 byte start code becomes a 4 byte length - 2x is plenty
+    // (the per-frame memset of the whole buffer was only there for debugging)
+    new_frag = (uint8_t*)malloc((size_t)fragment_buffer_size*2);
+    if (!new_frag) {
+        fprintf(stderr,"MP4CORE: ERROR - out of memory adding video fragment\n");
+        return -1;
+    }
 
     if (fmp4->video_media_type == MEDIA_TYPE_HEVC) {
         updated_fragment_buffer_size = replace_startcode_with_size_hevc(fragment_buffer, fragment_buffer_size, new_frag, fragment_buffer_size*2);
@@ -1702,19 +1777,33 @@ int fmp4_audio_fragment_add(fragment_file_struct *fmp4,
     int frag = track_data->fragment_count;
 
     if (frag >= MAX_FRAGMENTS) {
-        fprintf(stderr,"MP4CORE: ERROR - EXCEEDED NUMBER OF AUDIO FRAGMENTS: %d!  ATID:%d\n", frag, atid);
-        exit(0);
+        fprintf(stderr,"MP4CORE: ERROR - EXCEEDED NUMBER OF AUDIO FRAGMENTS: %d!  ATID:%d (dropping frame)\n", frag, atid);
+        return -1;
+    }
+    if (!fragment_buffer || fragment_buffer_size <= 0) {
+        return -1;
     }
 
     if (frag == 0) {
         track_data->fragment_start_timestamp = fragment_timestamp * fmp4->timescale; // should this be sampling rate instead?
     }
 
-    new_frag = (uint8_t*)malloc(fragment_buffer_size*2);
+    // only strip an actual ADTS header (sync word 0xFFF) - fMP4 carries raw AAC
+    if (fragment_buffer_size >= ADTS_HEADER_SIZE &&
+        fragment_buffer[0] == 0xff && (fragment_buffer[1] & 0xf0) == 0xf0) {
+        header_size = ADTS_HEADER_SIZE + ((fragment_buffer[1] & 0x01) ? 0 : 2);  // check for crc
+    } else {
+        header_size = 0;
+    }
+    if (fragment_buffer_size - header_size <= 0) {
+        return -1;
+    }
 
-    memset(new_frag,0,fragment_buffer_size*2);  // debugging
-
-    header_size = ADTS_HEADER_SIZE + ((fragment_buffer[1] & 0x01) ? 0 : 2);  // check for crc
+    new_frag = (uint8_t*)malloc((size_t)fragment_buffer_size);
+    if (!new_frag) {
+        fprintf(stderr,"MP4CORE: ERROR - out of memory adding audio fragment\n");
+        return -1;
+    }
 
     fragment_buffer_size -= header_size;
     memcpy(new_frag, fragment_buffer + header_size, fragment_buffer_size);
